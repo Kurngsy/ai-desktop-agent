@@ -262,6 +262,7 @@ def main():
                 "enabled": True,
             },
         )
+        event_cursor = rpc("events", {"since": 0, "timeout": 0.0, "limit": 500})["cursor"]
         main_run = rpc("visual_skill_run", {"name": SKILL_NAME})["run"]
 
         def terminal_run(run_id):
@@ -271,12 +272,22 @@ def main():
         main_finished = wait_until(lambda: terminal_run(main_run["run_id"]), timeout=15.0)
         if main_finished["status"] != "completed" or main_finished["verification"]["status"] != "confirmed":
             raise RuntimeError("main skill was not confirmed: %s" % main_finished)
-        reflex_wait = wait_until(
-            lambda: (lambda payload: payload if payload.get("state") == "fired" else None)(
-                optional_rpc("visual_reflex_status", {}).get("visual_reflexes", {}).get("recent", [{}])[-1]
-            ),
-            timeout=10.0,
-        )
+        def current_reflex_fired():
+            items = rpc(
+                "events",
+                {"since": event_cursor, "timeout": 0.0, "limit": 500},
+            ).get("events", [])
+            return next(
+                (
+                    item for item in items
+                    if item.get("type") == "visual_reflex"
+                    and item.get("name") == REFLEX_NAME
+                    and item.get("state") == "fired"
+                ),
+                None,
+            )
+
+        reflex_wait = wait_until(current_reflex_fired, timeout=10.0)
         reflex_run_id = reflex_wait["run_id"]
         reflex_skill_finished = wait_until(lambda: terminal_run(reflex_run_id), timeout=8.0)
         main_receipt = rpc("visual_skill_receipts", {"run_id": main_run["run_id"]})["receipt"]
