@@ -4,8 +4,11 @@ This module deliberately measures pixels instead of interpreting them. It does
 not use a vision-language model, OCR, object detection or any network service.
 """
 
+import base64
 import collections
 import copy
+import io
+import json
 import math
 import threading
 import time
@@ -19,6 +22,19 @@ DEFAULT_STABLE_MS = 250.0
 EDGE_THRESHOLD = 24.0
 CHANGE_THRESHOLD = 18.0
 MAX_PROPOSALS = 16
+DEFAULT_INTERVAL_S = 0.20
+MIN_INTERVAL_S = 0.05
+MAX_INTERVAL_S = 5.0
+DEFAULT_HISTORY = 240
+MAX_HISTORY = 2000
+DEFAULT_MAX_REGIONS = 12
+MAX_REGIONS = 48
+DEFAULT_MAX_WATCHERS = 32
+MAX_CONDITION_CHARS = 8192
+MAX_CONDITION_DEPTH = 8
+MAX_CONDITION_NODES = 64
+MAX_ANNOTATION_LABEL = 256
+MAX_ANNOTATION_NOTE = 2000
 
 
 def _round_list(values, digits=2):
@@ -299,6 +315,7 @@ class VisualSceneTracker:
         self._previous_analysis = None
         self._previous_regions = []
         self._stable_since_ms = None
+        self._last_change_rev = 0
 
     def _grid_for(self, width, height):
         if self.grid is not None:
@@ -324,6 +341,10 @@ class VisualSceneTracker:
             self._stable_since_ms = float(captured_ms)
         elif previous is not None and not tiny_change:
             self._stable_since_ms = float(captured_ms)
+        if previous is None:
+            self._last_change_rev = self.rev
+        elif not tiny_change:
+            self._last_change_rev = self.rev
         stable_for_ms = 0.0 if previous is None else max(0.0, float(captured_ms) - self._stable_since_ms)
         stable = previous is not None and stable_for_ms >= self.stable_ms and tiny_change
         if not tiny_change:
@@ -401,6 +422,7 @@ class VisualSceneTracker:
             "stable_for_ms": round(float(stable_for_ms), 2),
             "metrics": dict(analysis["metrics"]),
             "motion": dict(motion),
+            "last_change_rev": self._last_change_rev,
             "changes": [dict(change) for change in analysis["changes"]],
             "regions": [self._public_region(region) for region in regions],
             "_regions_internal": regions,
@@ -412,7 +434,953 @@ class VisualSceneTracker:
         return {key: copy.deepcopy(value) for key, value in region.items() if not key.startswith("_") and key != "stable_since_ms"}
 
 
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _require_number(value, name, minimum=None, maximum=None):
+    if not _is_number(value):
+        raise ValueError("%s must be a finite number" % name)
+    value = float(value)
+    if minimum is not None and value < minimum:
+        raise ValueError("%s must be >= %s" % (name, minimum))
+    if maximum is not None and value > maximum:
+        raise ValueError("%s must be <= %s" % (name, maximum))
+
+
+def _require_revision(value, name):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("%s must be a non-negative integer" % name)
+
+
+def _require_region_id(value, name="region_id"):
+    if not isinstance(value, str) or not value or len(value) > 32:
+        raise ValueError("%s must be a non-empty string of at most 32 characters" % name)
+
+
+def _validate_numeric_ops(spec, name, minimum, maximum, keys):
+    if not isinstance(spec, dict):
+        raise ValueError("%s must be an object" % name)
+    unknown = set(spec) - set(keys) - {"region_id"}
+    if unknown:
+        raise ValueError("unknown %s fields: %s" % (name, ", ".join(sorted(unknown))))
+    matched = False
+    for key in keys:
+        if key in spec:
+            matched = True
+            _require_number(spec[key], "%s.%s" % (name, key), minimum, maximum)
+    if not matched:
+        raise ValueError("%s requires at least one numeric bound" % name)
+    if "region_id" in spec:
+        _require_region_id(spec["region_id"])
+
+
+def validate_condition(expression):
+    """Validate an AI-authored condition without storing or executing it."""
+    try:
+        encoded = json.dumps(expression, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError) as error:
+        raise ValueError("condition must be JSON-serializable: %s" % error)
+    if len(encoded) > MAX_CONDITION_CHARS:
+        raise ValueError("condition exceeds %d JSON characters" % MAX_CONDITION_CHARS)
+    counter = [0]
+
+    def walk(node, depth):
+        if depth > MAX_CONDITION_DEPTH:
+            raise ValueError("condition exceeds maximum depth %d" % MAX_CONDITION_DEPTH)
+        counter[0] += 1
+        if counter[0] > MAX_CONDITION_NODES:
+            raise ValueError("condition exceeds maximum node count %d" % MAX_CONDITION_NODES)
+        if not isinstance(node, dict) or len(node) != 1:
+            raise ValueError("each condition node must be an object with exactly one operator")
+        operator, spec = next(iter(node.items()))
+        if operator in ("all", "any"):
+            if not isinstance(spec, list) or not spec or len(spec) > MAX_CONDITION_NODES:
+                raise ValueError("%s requires a non-empty list" % operator)
+            for child in spec:
+                walk(child, depth + 1)
+            return
+        if operator == "not":
+            if not isinstance(spec, dict):
+                raise ValueError("not requires one condition object")
+            walk(spec, depth + 1)
+            return
+        if operator == "stable":
+            if not isinstance(spec, dict) or set(spec) - {"for_ms", "region_id"}:
+                raise ValueError("stable accepts for_ms and optional region_id")
+            _require_number(spec.get("for_ms", 0), "stable.for_ms", 0, 3600000)
+            if "region_id" in spec:
+                _require_region_id(spec["region_id"])
+            return
+        if operator == "changed":
+            if not isinstance(spec, dict) or set(spec) - {"since_rev", "region_id", "min_changed_ratio"}:
+                raise ValueError("changed accepts since_rev, optional region_id and min_changed_ratio")
+            _require_revision(spec.get("since_rev"), "changed.since_rev")
+            if "region_id" in spec:
+                _require_region_id(spec["region_id"])
+            if "min_changed_ratio" in spec:
+                _require_number(spec["min_changed_ratio"], "changed.min_changed_ratio", 0, 1)
+            return
+        if operator == "motion":
+            _validate_numeric_ops(spec, "motion", 0, 1, ("gt", "gte", "lt", "lte", "min", "max"))
+            return
+        if operator == "brightness":
+            _validate_numeric_ops(spec, "brightness", 0, 255, ("gt", "gte", "lt", "lte", "min", "max"))
+            return
+        if operator == "edge_density":
+            _validate_numeric_ops(spec, "edge_density", 0, 1, ("gt", "gte", "lt", "lte", "min", "max"))
+            return
+        if operator == "color":
+            if not isinstance(spec, dict) or set(spec) - {"rgb", "max_distance", "region_id"}:
+                raise ValueError("color accepts rgb, max_distance and optional region_id")
+            rgb = spec.get("rgb")
+            if not isinstance(rgb, list) or len(rgb) != 3:
+                raise ValueError("color.rgb must contain three numbers")
+            for index, value in enumerate(rgb):
+                _require_number(value, "color.rgb[%d]" % index, 0, 255)
+            _require_number(spec.get("max_distance"), "color.max_distance", 0, 442.0)
+            if "region_id" in spec:
+                _require_region_id(spec["region_id"])
+            return
+        if operator == "region_exists":
+            if not isinstance(spec, dict) or set(spec) - {"region_id", "annotated"}:
+                raise ValueError("region_exists accepts region_id and optional annotated")
+            _require_region_id(spec.get("region_id"))
+            if "annotated" in spec and not isinstance(spec["annotated"], bool):
+                raise ValueError("region_exists.annotated must be boolean")
+            return
+        if operator == "annotation":
+            if not isinstance(spec, dict) or set(spec) - {"region_id", "label_contains", "stale"}:
+                raise ValueError("annotation accepts region_id, label_contains and stale")
+            _require_region_id(spec.get("region_id"))
+            if "label_contains" in spec and (not isinstance(spec["label_contains"], str) or len(spec["label_contains"]) > 256):
+                raise ValueError("annotation.label_contains must be a string of at most 256 characters")
+            if "stale" in spec and not isinstance(spec["stale"], bool):
+                raise ValueError("annotation.stale must be boolean")
+            return
+        if operator == "scene_rev":
+            if not isinstance(spec, dict) or not spec or set(spec) - {"gte", "gt", "eq"}:
+                raise ValueError("scene_rev accepts gte, gt or eq")
+            for key, value in spec.items():
+                _require_revision(value, "scene_rev.%s" % key)
+            return
+        raise ValueError("unknown condition operator: %s" % operator)
+
+    walk(expression, 0)
+
+
+def _find_scene_region(scene, region_id):
+    for region in scene.get("regions") or []:
+        if region.get("id") == region_id:
+            return region
+    return None
+
+
+def _numeric_matches(actual, spec):
+    checks = []
+    for key, op in (
+        ("gt", lambda value: actual > value),
+        ("gte", lambda value: actual >= value),
+        ("lt", lambda value: actual < value),
+        ("lte", lambda value: actual <= value),
+        ("min", lambda value: actual >= value),
+        ("max", lambda value: actual <= value),
+    ):
+        if key in spec:
+            checks.append(bool(op(float(spec[key]))))
+    return all(checks)
+
+
+def evaluate_condition(expression, scene):
+    """Evaluate neutral facts; no branch assigns application semantics."""
+    validate_condition(expression)
+
+    def evaluate(node):
+        operator, spec = next(iter(node.items()))
+        if operator == "all":
+            children = [evaluate(child) for child in spec]
+            return {"satisfied": all(child["satisfied"] for child in children),
+                    "evidence": {"all": [child["evidence"] for child in children]}}
+        if operator == "any":
+            children = [evaluate(child) for child in spec]
+            return {"satisfied": any(child["satisfied"] for child in children),
+                    "evidence": {"any": [child["evidence"] for child in children]}}
+        if operator == "not":
+            child = evaluate(spec)
+            return {"satisfied": not child["satisfied"], "evidence": {"not": child["evidence"]}}
+        region = _find_scene_region(scene, spec.get("region_id")) if spec.get("region_id") else None
+        region_required = bool(spec.get("region_id"))
+        if operator == "stable":
+            actual = float(region.get("stable_for_ms", 0.0)) if region else float(scene.get("stable_for_ms", 0.0))
+            satisfied = (not region_required or region is not None) and actual >= float(spec.get("for_ms", 0))
+            return {"satisfied": satisfied, "evidence": {"stable_for_ms": round(actual, 2)}}
+        if operator == "changed":
+            changed_rev = int(region.get("last_changed_rev", 0)) if region else int(scene.get("last_change_rev", 0))
+            satisfied = (not region_required or region is not None) and changed_rev > int(spec["since_rev"])
+            return {"satisfied": satisfied, "evidence": {"last_changed_rev": changed_rev}}
+        if operator in ("motion", "brightness", "edge_density"):
+            if region_required and region is None:
+                return {"satisfied": False, "evidence": {operator: None, "region_exists": False}}
+            if operator == "motion":
+                actual = region["signals"]["motion"] if region else scene.get("motion", {}).get("score", 0.0)
+            elif region:
+                actual = region["signals"][operator]
+            else:
+                actual = scene.get("metrics", {}).get(operator, 0.0)
+            return {"satisfied": _numeric_matches(float(actual), spec), "evidence": {operator: round(float(actual), 6)}}
+        if operator == "color":
+            if region_required and region is None:
+                return {"satisfied": False, "evidence": {"color_rgb": None}}
+            actual = region["signals"]["mean_rgb"] if region else scene.get("metrics", {}).get("mean_rgb", [0, 0, 0])
+            distance = float(np.linalg.norm(np.asarray(actual, dtype=np.float32) - np.asarray(spec["rgb"], dtype=np.float32)))
+            return {"satisfied": distance <= float(spec["max_distance"]),
+                    "evidence": {"mean_rgb": list(actual), "distance": round(distance, 3)}}
+        if operator == "region_exists":
+            satisfied = region is not None
+            if satisfied and "annotated" in spec:
+                satisfied = bool(region.get("annotation")) is bool(spec["annotated"])
+            return {"satisfied": satisfied, "evidence": {"region_id": spec["region_id"], "exists": region is not None}}
+        if operator == "annotation":
+            annotation = region.get("annotation") if region else None
+            satisfied = bool(annotation)
+            if satisfied and "label_contains" in spec:
+                satisfied = spec["label_contains"] in str(annotation.get("label", ""))
+            if satisfied and "stale" in spec:
+                satisfied = bool(annotation.get("stale")) is bool(spec["stale"])
+            return {"satisfied": satisfied,
+                    "evidence": {"annotation": copy.deepcopy(annotation) if annotation else None}}
+        if operator == "scene_rev":
+            actual = int(scene.get("rev", 0))
+            checks = []
+            if "gte" in spec:
+                checks.append(actual >= int(spec["gte"]))
+            if "gt" in spec:
+                checks.append(actual > int(spec["gt"]))
+            if "eq" in spec:
+                checks.append(actual == int(spec["eq"]))
+            return {"satisfied": all(checks), "evidence": {"scene_rev": actual}}
+        raise ValueError("unknown condition operator: %s" % operator)
+
+    return evaluate(expression)
+
+
+def _encode_image(frame, max_width=960, quality=72, image_format="JPEG"):
+    source = np.asarray(frame[:, :, :3], dtype=np.uint8)
+    height, width = source.shape[:2]
+    target_width = int(max_width)
+    if target_width <= 0:
+        target_width = width
+    target_width = min(width, target_width)
+    target_height = max(1, int(round(height * target_width / float(width))))
+    image = Image.fromarray(source, mode="RGB")
+    if (target_width, target_height) != (width, height):
+        image = image.resize((target_width, target_height), Image.Resampling.BILINEAR)
+    fmt = str(image_format).upper()
+    if fmt not in ("JPEG", "PNG"):
+        raise ValueError("format must be JPEG or PNG")
+    buffer = io.BytesIO()
+    if fmt == "JPEG":
+        image.save(buffer, format="JPEG", quality=int(quality), optimize=False)
+        mime = "image/jpeg"
+    else:
+        image.save(buffer, format="PNG", optimize=False)
+        mime = "image/png"
+    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+    return {
+        "image": "data:%s;base64,%s" % (mime, encoded),
+        "image_width": target_width,
+        "image_height": target_height,
+        "source_width": width,
+        "source_height": height,
+        "file_written": False,
+    }
+
+
+def _region_signature(rgb):
+    source = np.asarray(rgb[:, :, :3], dtype=np.uint8)
+    if source.size == 0:
+        return [0.0] * 48
+    image = Image.fromarray(source, mode="RGB").resize((4, 4), Image.Resampling.BILINEAR)
+    return [round(float(value), 2) for value in np.asarray(image, dtype=np.float32).reshape(-1)]
+
+
+def _measure_local_box(frame, bbox, previous_frame=None):
+    source_height, source_width = frame.shape[:2]
+    x, y, width, height = [int(value) for value in bbox]
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(source_width, x + width), min(source_height, y + height)
+    if x1 <= x0 or y1 <= y0:
+        raise ValueError("box lies outside the captured frame")
+    crop = frame[y0:y1, x0:x1]
+    metrics = _frame_metrics(crop)
+    motion = 0.0
+    if previous_frame is not None and previous_frame.shape == frame.shape:
+        delta = np.abs(crop.astype(np.float32) - previous_frame[y0:y1, x0:x1].astype(np.float32)).mean(axis=2)
+        motion = float(delta.mean()) / 255.0
+    return {
+        "bbox_local": [x0, y0, x1 - x0, y1 - y0],
+        "bbox_norm": [round(x0 / float(source_width), 6), round(y0 / float(source_height), 6),
+                      round((x1 - x0) / float(source_width), 6), round((y1 - y0) / float(source_height), 6)],
+        "signals": {
+            "motion": round(motion, 6),
+            "edge_density": metrics["edge_density"],
+            "mean_rgb": metrics["mean_rgb"],
+            "brightness": metrics["brightness"],
+        },
+        "signature": _region_signature(crop),
+    }
+
+
+class VisualWorld:
+    """Resident memory, annotations and asynchronous neutral conditions."""
+
+    def __init__(self, capture, publish=None, now_ms=None, monotonic=None):
+        if not callable(capture):
+            raise ValueError("capture must be callable")
+        self.capture = capture
+        self.publish = publish or (lambda event: None)
+        self.now_ms = now_ms or (lambda: time.time() * 1000.0)
+        self.monotonic = monotonic or time.monotonic
+        self.lock = threading.RLock()
+        self.condition = threading.Condition(self.lock)
+        self._sample_lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.thread = None
+        self.running = False
+        self.started_ms = None
+        self.stopped_ms = None
+        self.config = {
+            "interval_s": DEFAULT_INTERVAL_S,
+            "analysis_width": DEFAULT_ANALYSIS_WIDTH,
+            "stable_ms": DEFAULT_STABLE_MS,
+            "history": DEFAULT_HISTORY,
+            "max_regions": DEFAULT_MAX_REGIONS,
+            "max_watchers": DEFAULT_MAX_WATCHERS,
+        }
+        self._reset_state_locked()
+
+    def _reset_state_locked(self):
+        self.tracker = VisualSceneTracker(
+            stable_ms=self.config["stable_ms"],
+            analysis_width=self.config["analysis_width"],
+        )
+        self.scenes = collections.OrderedDict()
+        self.annotations = collections.OrderedDict()
+        self.watches = collections.OrderedDict()
+        self.next_watch_id = 1
+        self.next_annotation_id = 1
+        self.finished_watches = collections.deque(maxlen=128)
+        self.current_scene = None
+        self.current_frame = None
+        self.previous_frame = None
+        self.current_meta = {}
+        self.successful_samples = 0
+        self.failure_count = 0
+        self.last_error = None
+        self.last_capture_monotonic = None
+        self.world_id = "visual-%d" % int(time.time() * 1000)
+
+    def configure(self, config=None):
+        values = dict(config or {})
+        allowed = set(self.config)
+        unknown = set(values) - allowed
+        if unknown:
+            raise ValueError("unknown visual world settings: %s" % ", ".join(sorted(unknown)))
+        with self.lock:
+            if self.running:
+                raise ValueError("visual world cannot be reconfigured while running")
+            updated = dict(self.config)
+            updated.update(values)
+            interval = float(updated["interval_s"])
+            if not math.isfinite(interval) or interval < MIN_INTERVAL_S or interval > MAX_INTERVAL_S:
+                raise ValueError("interval_s must be between %.2f and %.2f" % (MIN_INTERVAL_S, MAX_INTERVAL_S))
+            analysis_width = int(updated["analysis_width"])
+            if analysis_width < 64 or analysis_width > 960:
+                raise ValueError("analysis_width must be between 64 and 960")
+            stable_ms = float(updated["stable_ms"])
+            _require_number(stable_ms, "stable_ms", 0, 3600000)
+            history = int(updated["history"])
+            if history < 1 or history > MAX_HISTORY:
+                raise ValueError("history must be between 1 and %d" % MAX_HISTORY)
+            max_regions = int(updated["max_regions"])
+            if max_regions < 1 or max_regions > MAX_REGIONS:
+                raise ValueError("max_regions must be between 1 and %d" % MAX_REGIONS)
+            max_watchers = int(updated["max_watchers"])
+            if max_watchers < 1 or max_watchers > DEFAULT_MAX_WATCHERS:
+                raise ValueError("max_watchers must be between 1 and %d" % DEFAULT_MAX_WATCHERS)
+            updated.update({
+                "interval_s": interval,
+                "analysis_width": analysis_width,
+                "stable_ms": stable_ms,
+                "history": history,
+                "max_regions": max_regions,
+                "max_watchers": max_watchers,
+            })
+            self.config = updated
+            self._reset_state_locked()
+            return dict(self.config)
+
+    def start(self):
+        with self.lock:
+            if self.running:
+                return self.status()
+            self.running = True
+            self.stop_event.clear()
+            self.started_ms = float(self.now_ms())
+            self.stopped_ms = None
+            self.thread = threading.Thread(target=self._run, name="visual-world", daemon=True)
+            self.thread.start()
+            return self.status()
+
+    def stop(self, timeout=3.0):
+        self.stop_event.set()
+        with self.condition:
+            self.condition.notify_all()
+        thread = self.thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(max(0.0, float(timeout)))
+        with self.lock:
+            self.running = False
+            self.thread = None
+            self.stopped_ms = float(self.now_ms())
+            return self.status()
+
+    def _run(self):
+        while not self.stop_event.is_set():
+            started = self.monotonic()
+            try:
+                self.sample_once()
+            except Exception:
+                pass
+            with self.lock:
+                failures = self.failure_count
+                base = float(self.config["interval_s"])
+            delay = min(5.0, base * (2 ** min(5, max(0, failures - 1)))) if failures else base
+            elapsed = self.monotonic() - started
+            self.stop_event.wait(max(0.01, delay - elapsed))
+        with self.lock:
+            self.running = False
+
+    def _publish_stale(self, annotation, reason, rev):
+        if annotation.get("stale"):
+            return
+        annotation["stale"] = True
+        annotation["stale_reason"] = reason
+        annotation["stale_rev"] = rev
+        self.publish({
+            "type": "visual_annotation_stale",
+            "world_id": self.world_id,
+            "scene_rev": rev,
+            "region_id": annotation["region_id"],
+            "label": annotation["label"],
+            "reason": reason,
+        })
+
+    def _annotation_public(self, annotation):
+        return {key: copy.deepcopy(value) for key, value in annotation.items()
+                if not key.startswith("_") and key not in ("reference_signature", "last_signature", "manual_bbox")}
+
+    def _apply_annotations_locked(self, scene, frame, previous_frame, captured_mono):
+        public_regions = [copy.deepcopy(region) for region in scene["regions"]]
+        internal_regions = {region["id"]: region for region in scene.get("_regions_internal", [])}
+        offset_x, offset_y = scene.get("offset", [0, 0])
+        manual_regions = []
+        for region in public_regions:
+            annotation = self.annotations.get(region["id"])
+            if annotation is None:
+                continue
+            internal = internal_regions.get(region["id"])
+            if internal is not None:
+                distance = _signature_distance(internal.get("_signature"), annotation.get("reference_signature"))
+                if distance > 30.0:
+                    self._publish_stale(annotation, "appearance_changed", scene["rev"])
+            region["annotation"] = self._annotation_public(annotation)
+
+        for annotation in self.annotations.values():
+            if not annotation.get("manual_bbox"):
+                if not any(region["id"] == annotation["region_id"] for region in public_regions):
+                    self._publish_stale(annotation, "region_missing", scene["rev"])
+                continue
+            measured = _measure_local_box(frame, annotation["manual_bbox"], previous_frame)
+            local = measured["bbox_local"]
+            distance = _signature_distance(measured["signature"], annotation["reference_signature"])
+            motion = measured["signals"]["motion"]
+            if distance > 30.0:
+                self._publish_stale(annotation, "appearance_changed", scene["rev"])
+            previous_signature = annotation.get("last_signature")
+            if previous_signature is None or _signature_distance(measured["signature"], previous_signature) > 8.0 or motion > 0.008:
+                annotation["stable_since_ms"] = float(scene["captured_ms"])
+                annotation["last_changed_rev"] = scene["rev"]
+            stable_for = max(0.0, float(scene["captured_ms"]) - float(annotation.get("stable_since_ms", scene["captured_ms"])))
+            annotation["last_signature"] = measured["signature"]
+            manual_region = {
+                "id": annotation["region_id"],
+                "bbox": [offset_x + local[0], offset_y + local[1], local[2], local[3]],
+                "bbox_local": local,
+                "bbox_norm": measured["bbox_norm"],
+                "signals": measured["signals"],
+                "score": 1.0,
+                "first_seen_rev": annotation["created_rev"],
+                "last_seen_rev": scene["rev"],
+                "last_changed_rev": annotation.get("last_changed_rev", annotation["created_rev"]),
+                "stable_for_ms": round(stable_for, 2),
+                "annotation": self._annotation_public(annotation),
+            }
+            manual_regions.append(manual_region)
+        scene["regions"] = manual_regions + public_regions
+
+    def _evaluate_watches_locked(self, scene):
+        monotonic_now = self.monotonic()
+        for watch in list(self.watches.values()):
+            if watch["status"] != "active":
+                continue
+            if watch.get("deadline_monotonic") is not None and monotonic_now >= watch["deadline_monotonic"]:
+                watch["status"] = "timeout"
+                watch["finished_rev"] = scene["rev"]
+                self.publish({
+                    "type": "visual_condition",
+                    "world_id": self.world_id,
+                    "watch_id": watch["watch_id"],
+                    "name": watch["name"],
+                    "state": "timeout",
+                    "scene_rev": scene["rev"],
+                    "evidence": {"timeout_s": watch["timeout_s"]},
+                })
+                self.finished_watches.append(self._watch_public(watch))
+                del self.watches[watch["watch_id"]]
+                continue
+            result = evaluate_condition(watch["expression"], scene)
+            was_satisfied = watch["was_satisfied"]
+            watch["last_evaluated_rev"] = scene["rev"]
+            watch["last_evidence"] = result["evidence"]
+            if result["satisfied"] and not was_satisfied:
+                watch["status"] = "satisfied"
+                watch["finished_rev"] = scene["rev"]
+                watch["fired_count"] += 1
+                self.publish({
+                    "type": "visual_condition",
+                    "world_id": self.world_id,
+                    "watch_id": watch["watch_id"],
+                    "name": watch["name"],
+                    "state": "satisfied",
+                    "scene_rev": scene["rev"],
+                    "evidence": result["evidence"],
+                })
+                if watch["once"]:
+                    self.finished_watches.append(self._watch_public(watch))
+                    del self.watches[watch["watch_id"]]
+                else:
+                    watch["was_satisfied"] = True
+            else:
+                watch["was_satisfied"] = bool(result["satisfied"])
+
+    def sample_once(self):
+        with self._sample_lock:
+            try:
+                captured = self.capture()
+                if isinstance(captured, tuple) and len(captured) == 2:
+                    frame, meta = captured
+                else:
+                    frame, meta = captured, {}
+                frame = np.asarray(frame[:, :, :3], dtype=np.uint8)
+                if frame.ndim != 3 or frame.shape[2] != 3 or frame.shape[0] < 2 or frame.shape[1] < 2:
+                    raise ValueError("capture must return a non-empty RGB frame")
+                meta = dict(meta or {})
+                captured_ms = float(self.now_ms())
+                captured_mono = self.monotonic()
+                with self.lock:
+                    offset = meta.get("offset") or [0, 0]
+                    internal_scene = self.tracker.update(frame, captured_ms=captured_ms, offset=offset)
+                    previous_frame = self.previous_frame
+                    self._apply_annotations_locked(internal_scene, frame, previous_frame, captured_mono)
+                    scene = {key: copy.deepcopy(value) for key, value in internal_scene.items()
+                             if not key.startswith("_")}
+                    scene["scene_rev"] = scene["rev"]
+                    scene["world_id"] = self.world_id
+                    scene["offset"] = [int(offset[0]), int(offset[1])]
+                    for key in ("foreground", "target", "target_foreground", "target_topmost_at_center", "paused_reason"):
+                        if key in meta:
+                            scene[key] = copy.deepcopy(meta[key])
+                    scene["annotations"] = [self._annotation_public(annotation) for annotation in self.annotations.values()]
+                    max_regions = int(self.config["max_regions"])
+                    annotated = [region for region in scene["regions"] if region.get("annotation")]
+                    plain = [region for region in scene["regions"] if not region.get("annotation")]
+                    scene["regions"] = (annotated + plain)[:max_regions]
+                    analysis_frame, _, _ = _resize_for_analysis(frame, int(self.config["analysis_width"]))
+                    self.scenes[scene["rev"]] = {
+                        "scene": copy.deepcopy(scene),
+                        "thumb": analysis_frame.copy(),
+                    }
+                    while len(self.scenes) > int(self.config["history"]):
+                        self.scenes.popitem(last=False)
+                    self.current_scene = scene
+                    self.current_frame = frame.copy()
+                    self.previous_frame = frame.copy()
+                    self.current_meta = meta
+                    self.successful_samples += 1
+                    self.failure_count = 0
+                    self.last_error = None
+                    self.last_capture_monotonic = captured_mono
+                    self._evaluate_watches_locked(scene)
+                    self.condition.notify_all()
+                    return copy.deepcopy(scene)
+            except Exception as error:
+                with self.lock:
+                    self.failure_count += 1
+                    self.last_error = {"type": type(error).__name__, "message": str(error)}
+                    if self.failure_count == 1:
+                        self.publish({
+                            "type": "visual_world_unavailable",
+                            "world_id": self.world_id,
+                            "error": dict(self.last_error),
+                            "scene_rev": self.current_scene["rev"] if self.current_scene else None,
+                        })
+                    self.condition.notify_all()
+                raise
+
+    def brief(self, max_regions=None, max_changes=8, include_annotations=True):
+        with self.lock:
+            if self.current_scene is None:
+                raise ValueError("visual world has not captured a scene yet")
+            scene = copy.deepcopy(self.current_scene)
+            limit = int(max_regions if max_regions is not None else self.config["max_regions"])
+            limit = max(1, min(MAX_REGIONS, limit))
+            scene["regions"] = scene["regions"][:limit]
+            scene["changes"] = scene.get("changes", [])[:max(0, min(32, int(max_changes)))]
+            if not include_annotations:
+                for region in scene["regions"]:
+                    region.pop("annotation", None)
+                scene["annotations"] = []
+            scene["truncated_regions"] = len(self.current_scene["regions"]) > limit
+            return scene
+
+    def inspect(self, region_id=None, bbox=None, max_width=960, quality=72, image_format="JPEG", include_image=True):
+        with self.lock:
+            if self.current_frame is None or self.current_scene is None:
+                raise ValueError("visual world has not captured a scene yet")
+            offset_x, offset_y = self.current_scene.get("offset", [0, 0])
+            if region_id is not None:
+                _require_region_id(region_id)
+                region = _find_scene_region(self.current_scene, region_id)
+                if region is None:
+                    raise ValueError("unknown visual region: %s" % region_id)
+                local_bbox = list(region["bbox_local"])
+            elif bbox is not None:
+                if not isinstance(bbox, list) or len(bbox) != 4:
+                    raise ValueError("bbox must be [x,y,width,height] in capture-local pixels")
+                local_bbox = [int(value) for value in bbox]
+                if local_bbox[2] <= 0 or local_bbox[3] <= 0:
+                    raise ValueError("bbox width and height must be positive")
+            else:
+                raise ValueError("inspect requires region_id or bbox")
+            frame = self.current_frame
+            height, width = frame.shape[:2]
+            x, y, box_width, box_height = local_bbox
+            x0, y0 = max(0, x), max(0, y)
+            x1, y1 = min(width, x + box_width), min(height, y + box_height)
+            if x1 <= x0 or y1 <= y0:
+                raise ValueError("inspection box lies outside the captured frame")
+            crop = frame[y0:y1, x0:x1]
+            measured = _measure_local_box(frame, [x0, y0, x1 - x0, y1 - y0], self.previous_frame)
+            result = {
+                "region_id": region_id,
+                "scene_rev": self.current_scene["rev"],
+                "bbox": [offset_x + x0, offset_y + y0, x1 - x0, y1 - y0],
+                "bbox_local": [x0, y0, x1 - x0, y1 - y0],
+                "bbox_norm": measured["bbox_norm"],
+                "metrics": measured["signals"],
+                "coordinate_space": "screen_px",
+                "local_coordinate_space": "capture_px",
+                "file_written": False,
+            }
+            if include_image:
+                result.update(_encode_image(crop, max_width=max_width, quality=quality, image_format=image_format))
+            else:
+                result["image"] = None
+            return result
+
+    def diff(self, since_rev, include_images=False, max_changes=8):
+        since_rev = int(since_rev)
+        if since_rev < 0:
+            raise ValueError("since_rev must be non-negative")
+        with self.lock:
+            if self.current_scene is None or self.current_frame is None:
+                raise ValueError("visual world has not captured a scene yet")
+            current_rev = int(self.current_scene["rev"])
+            if since_rev > current_rev:
+                raise ValueError("since_rev cannot be newer than the current scene")
+            revisions = sorted(self.scenes)
+            if not revisions:
+                raise ValueError("visual history is empty")
+            minimum = revisions[0]
+            baseline_expired = since_rev < minimum
+            if since_rev in self.scenes:
+                baseline_rev = since_rev
+            else:
+                later = [rev for rev in revisions if rev >= since_rev]
+                baseline_rev = later[0] if later else revisions[-1]
+            baseline_thumb = self.scenes[baseline_rev]["thumb"]
+            current_thumb, _, _ = _resize_for_analysis(self.current_frame, int(self.config["analysis_width"]))
+            analysis = analyze_frame(
+                current_thumb,
+                previous=baseline_thumb,
+                analysis_width=int(self.config["analysis_width"]),
+            )
+            scale_x = float(self.current_scene["width"]) / float(current_thumb.shape[1])
+            scale_y = float(self.current_scene["height"]) / float(current_thumb.shape[0])
+            changes = []
+            for change in analysis["changes"]:
+                x, y, width, height = change["bbox"]
+                copied = copy.deepcopy(change)
+                copied["bbox"] = [int(round(x * scale_x)), int(round(y * scale_y)),
+                                  int(round(width * scale_x)), int(round(height * scale_y))]
+                changes.append(copied)
+            changes = changes[:max(0, min(32, int(max_changes)))]
+            result = {
+                "since_rev": since_rev,
+                "current_rev": current_rev,
+                "baseline_rev": baseline_rev,
+                "baseline_expired": bool(baseline_expired),
+                "motion": analysis["motion"],
+                "changes": changes,
+                "change_count": len(changes),
+                "before_image": None,
+                "after_image": None,
+                "file_written": False,
+            }
+            if include_images:
+                before = _encode_image(baseline_thumb, max_width=int(self.config["analysis_width"]), quality=58)
+                after = _encode_image(current_thumb, max_width=int(self.config["analysis_width"]), quality=58)
+                result["before_image"] = before["image"]
+                result["after_image"] = after["image"]
+                result["memory_image_width"] = before["image_width"]
+                result["memory_image_height"] = before["image_height"]
+            return result
+
+    def annotate(self, label, region_id=None, bbox=None, note=""):
+        if not isinstance(label, str) or not label.strip() or len(label) > MAX_ANNOTATION_LABEL:
+            raise ValueError("label must be a non-empty string of at most %d characters" % MAX_ANNOTATION_LABEL)
+        if not isinstance(note, str) or len(note) > MAX_ANNOTATION_NOTE:
+            raise ValueError("note must be a string of at most %d characters" % MAX_ANNOTATION_NOTE)
+        if (region_id is None) == (bbox is None):
+            raise ValueError("annotate requires exactly one of region_id or bbox")
+        with self.lock:
+            if self.current_scene is None or self.current_frame is None:
+                raise ValueError("visual world has not captured a scene yet")
+            if region_id is not None:
+                region = _find_scene_region(self.current_scene, region_id)
+                if region is None:
+                    raise ValueError("unknown visual region: %s" % region_id)
+                internal = next(
+                    (item for item in self.tracker._previous_regions if item["id"] == region_id), None
+                )
+                if internal is None:
+                    raise ValueError("region no longer has a trackable visual signature: %s" % region_id)
+                manual_bbox = None
+                signature = list(internal.get("_signature") or [])
+            else:
+                if not isinstance(bbox, list) or len(bbox) != 4:
+                    raise ValueError("bbox must be [x,y,width,height] in capture-local pixels")
+                x, y, width, height = [int(value) for value in bbox]
+                if width <= 0 or height <= 0:
+                    raise ValueError("bbox width and height must be positive")
+                region_id = "A%d" % self.next_annotation_id
+                manual_bbox = [x, y, width, height]
+                measured = _measure_local_box(self.current_frame, manual_bbox, self.previous_frame)
+                signature = measured["signature"]
+            annotation = {
+                "region_id": region_id,
+                "label": label.strip(),
+                "note": note,
+                "created_rev": self.current_scene["rev"],
+                "created_ms": self.current_scene["captured_ms"],
+                "stale": False,
+                "stale_reason": None,
+                "stale_rev": None,
+                "reference_signature": signature,
+                "last_signature": signature,
+                "manual_bbox": manual_bbox,
+                "stable_since_ms": self.current_scene["captured_ms"],
+                "last_changed_rev": self.current_scene["rev"],
+            }
+            if manual_bbox is not None:
+                self.next_annotation_id += 1
+            self.annotations[region_id] = annotation
+            if manual_bbox is not None:
+                # Refresh the current public scene immediately so callers can
+                # inspect or query the new annotation without waiting a frame.
+                self._apply_annotations_locked(
+                    self.current_scene, self.current_frame, self.previous_frame, self.monotonic()
+                )
+            return self._annotation_public(annotation)
+
+    def unannotate(self, region_id):
+        _require_region_id(region_id)
+        with self.lock:
+            removed = self.annotations.pop(region_id, None)
+            if self.current_scene is not None:
+                self.current_scene["annotations"] = [
+                    self._annotation_public(annotation) for annotation in self.annotations.values()
+                ]
+                for region in self.current_scene.get("regions", []):
+                    if region.get("id") == region_id:
+                        region.pop("annotation", None)
+            return {"removed": removed is not None, "region_id": region_id}
+
+    def _watch_public(self, watch):
+        return {key: copy.deepcopy(value) for key, value in watch.items()
+                if not key.startswith("_") and key not in ("expression",)}
+
+    def watch_when(self, expression, name=None, once=True, timeout_s=None, fire_if_satisfied=True):
+        validate_condition(expression)
+        if name is not None and (not isinstance(name, str) or len(name) > 128):
+            raise ValueError("watch name must be a string of at most 128 characters")
+        if not isinstance(once, bool) or not isinstance(fire_if_satisfied, bool):
+            raise ValueError("once and fire_if_satisfied must be boolean")
+        if timeout_s is not None:
+            _require_number(timeout_s, "timeout_s", 0.001, 86400.0)
+        with self.condition:
+            active = [watch for watch in self.watches.values() if watch["status"] == "active"]
+            if len(active) >= int(self.config["max_watchers"]):
+                raise ValueError("visual watcher limit %d reached" % self.config["max_watchers"])
+            watch_id = "vw-%d" % self.next_watch_id
+            self.next_watch_id += 1
+            now = self.monotonic()
+            watch = {
+                "watch_id": watch_id,
+                "name": name or "",
+                "expression": copy.deepcopy(expression),
+                "status": "active",
+                "once": once,
+                "timeout_s": None if timeout_s is None else float(timeout_s),
+                "created_monotonic": now,
+                "deadline_monotonic": None if timeout_s is None else now + float(timeout_s),
+                "created_rev": self.current_scene["rev"] if self.current_scene else None,
+                "last_evaluated_rev": None,
+                "finished_rev": None,
+                "was_satisfied": False,
+                "last_evidence": None,
+                "fired_count": 0,
+            }
+            self.watches[watch_id] = watch
+            if self.current_scene is not None:
+                result = evaluate_condition(expression, self.current_scene)
+                watch["last_evaluated_rev"] = self.current_scene["rev"]
+                watch["last_evidence"] = result["evidence"]
+                if result["satisfied"] and fire_if_satisfied:
+                    watch["status"] = "satisfied"
+                    watch["finished_rev"] = self.current_scene["rev"]
+                    watch["fired_count"] += 1
+                    self.publish({
+                        "type": "visual_condition",
+                        "world_id": self.world_id,
+                        "watch_id": watch_id,
+                        "name": watch["name"],
+                        "state": "satisfied",
+                        "scene_rev": self.current_scene["rev"],
+                        "evidence": result["evidence"],
+                    })
+                    if once:
+                        self.finished_watches.append(self._watch_public(watch))
+                        del self.watches[watch_id]
+                    else:
+                        watch["was_satisfied"] = True
+                else:
+                    watch["was_satisfied"] = bool(result["satisfied"])
+            return self._watch_public(watch)
+
+    def watch_status(self, watch_id=None):
+        with self.lock:
+            if watch_id is not None:
+                watch = self.watches.get(watch_id)
+                if watch is None:
+                    watch = next((item for item in self.finished_watches if item["watch_id"] == watch_id), None)
+                if watch is None:
+                    raise ValueError("unknown visual watch: %s" % watch_id)
+                return self._watch_public(watch)
+            return {
+                "active": [self._watch_public(watch) for watch in self.watches.values()],
+                "finished": [copy.deepcopy(item) for item in self.finished_watches],
+            }
+
+    def watch_stop(self, watch_id):
+        with self.condition:
+            watch = self.watches.get(watch_id)
+            if watch is None:
+                finished = next((item for item in self.finished_watches if item["watch_id"] == watch_id), None)
+                if finished is None:
+                    raise ValueError("unknown visual watch: %s" % watch_id)
+                return self._watch_public(finished)
+            watch["status"] = "stopped"
+            watch["finished_rev"] = self.current_scene["rev"] if self.current_scene else None
+            self.finished_watches.append(self._watch_public(watch))
+            del self.watches[watch_id]
+            self.condition.notify_all()
+            return self._watch_public(watch)
+
+    def wait_condition(self, expression, timeout_s=10.0):
+        validate_condition(expression)
+        _require_number(timeout_s, "timeout_s", 0.0, 86400.0)
+        deadline = self.monotonic() + float(timeout_s)
+        with self.condition:
+            while True:
+                if self.current_scene is not None:
+                    result = evaluate_condition(expression, self.current_scene)
+                    if result["satisfied"]:
+                        return {
+                            "satisfied": True,
+                            "timed_out": False,
+                            "scene_rev": self.current_scene["rev"],
+                            "evidence": result["evidence"],
+                        }
+                remaining = deadline - self.monotonic()
+                if remaining <= 0:
+                    return {"satisfied": False, "timed_out": True,
+                            "scene_rev": self.current_scene["rev"] if self.current_scene else None,
+                            "evidence": None}
+                if not self.running and self.thread is None and self.successful_samples == 0:
+                    self.condition.wait(max(0.001, min(0.05, remaining)))
+                else:
+                    self.condition.wait(max(0.001, min(0.25, remaining)))
+
+    def clear(self, restart=True):
+        with self.lock:
+            keep_running = self.running
+            if keep_running and restart:
+                # The capture thread keeps running; resetting state is enough.
+                self._reset_state_locked()
+                self.running = keep_running
+                return self.status()
+            self._reset_state_locked()
+            return self.status()
+
+    def status(self):
+        with self.lock:
+            active = sum(1 for watch in self.watches.values() if watch["status"] == "active")
+            return {
+                "world_id": self.world_id,
+                "configured": True,
+                "running": bool(self.running and (self.thread is None or self.thread.is_alive())),
+                "scene_rev": self.current_scene["rev"] if self.current_scene else None,
+                "captured_ms": self.current_scene["captured_ms"] if self.current_scene else None,
+                "successful_samples": self.successful_samples,
+                "failure_count": self.failure_count,
+                "last_error": copy.deepcopy(self.last_error),
+                "history_scenes": len(self.scenes),
+                "annotations": len(self.annotations),
+                "active_watchers": active,
+                "max_watchers": int(self.config["max_watchers"]),
+                "config": dict(self.config),
+                "started_ms": self.started_ms,
+                "stopped_ms": self.stopped_ms,
+                "memory_only": True,
+            }
+
+
 __all__ = [
     "VisualSceneTracker",
+    "VisualWorld",
     "analyze_frame",
+    "evaluate_condition",
+    "validate_condition",
 ]

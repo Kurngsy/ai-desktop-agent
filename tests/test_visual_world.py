@@ -1,8 +1,15 @@
+import time
 import unittest
 
 import numpy as np
 
-from desktop_agent.visual_world import VisualSceneTracker, analyze_frame
+from desktop_agent.visual_world import (
+    VisualSceneTracker,
+    VisualWorld,
+    analyze_frame,
+    evaluate_condition,
+    validate_condition,
+)
 
 
 def solid(width, height, rgb):
@@ -109,6 +116,296 @@ class SceneTrackerTests(unittest.TestCase):
         self.assertTrue(set(first_ids) & set(second_ids))
         self.assertTrue(third_ids)
         self.assertFalse(set(third_ids) & set(second_ids))
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+    def epoch_ms(self):
+        return self.now * 1000.0
+
+
+class FakeCapture:
+    def __init__(self, frames):
+        self.frames = list(frames)
+        self.index = 0
+
+    def __call__(self):
+        item = self.frames[min(self.index, len(self.frames) - 1)]
+        self.index += 1
+        frame, meta = item if isinstance(item, tuple) else (item, {})
+        return frame.copy(), dict(meta)
+
+
+class VisualWorldMemoryTests(unittest.TestCase):
+    def make_world(self, frames, events=None, **config):
+        clock = FakeClock()
+        published = events if events is not None else []
+        world = VisualWorld(
+            FakeCapture(frames),
+            publish=published.append,
+            now_ms=clock.epoch_ms,
+            monotonic=clock.monotonic,
+        )
+        limits = {
+            "interval_s": 0.2,
+            "analysis_width": 160,
+            "stable_ms": 200.0,
+            "history": 8,
+            "max_regions": 12,
+            "max_watchers": 4,
+        }
+        limits.update(config)
+        world.configure(limits)
+        return world, clock, published
+
+    def test_brief_diff_and_bounded_memory_record_the_real_baseline(self):
+        black = solid(180, 120, (0, 0, 0))
+        changed = with_rectangle(black, 50, 40, 30, 20, (255, 255, 255))
+        world, clock, _ = self.make_world([black, black, changed], history=2)
+
+        world.sample_once()
+        world.sample_once()
+        before = world.brief()
+        clock.now += 0.3
+        world.sample_once()
+        difference = world.diff(since_rev=before["scene_rev"], include_images=False)
+
+        self.assertEqual(before["scene_rev"], 2)
+        self.assertEqual(difference["baseline_rev"], 2)
+        self.assertTrue(difference["changes"])
+        self.assertEqual(world.status()["history_scenes"], 2)
+
+    def test_expired_baseline_is_reported_instead_of_returning_fake_history(self):
+        frame = solid(160, 100, (10, 10, 10))
+        world, _, _ = self.make_world([frame], history=2)
+        world.sample_once()
+        world.sample_once()
+        world.sample_once()
+
+        result = world.diff(since_rev=1, include_images=False)
+
+        self.assertTrue(result["baseline_expired"])
+        self.assertEqual(result["baseline_rev"], 2)
+
+    def test_inspect_returns_a_memory_only_crop_with_coordinates_and_raw_metrics(self):
+        frame = with_rectangle(solid(200, 120, (0, 0, 0)), 40, 30, 60, 30, (255, 0, 0))
+        world, _, _ = self.make_world([(frame, {"offset": [300, 200]})])
+        scene = world.sample_once()
+        region_id = scene["regions"][0]["id"]
+
+        result = world.inspect(region_id=region_id, max_width=200, quality=80, include_image=True)
+
+        self.assertEqual(result["region_id"], region_id)
+        self.assertGreaterEqual(result["bbox"][0], 328)
+        self.assertLessEqual(result["bbox"][0], 342)
+        self.assertGreaterEqual(result["bbox"][1], 222)
+        self.assertLessEqual(result["bbox"][1], 232)
+        self.assertTrue(result["image"].startswith("data:image/jpeg;base64,"))
+        self.assertFalse(result["file_written"])
+        self.assertTrue(result["metrics"]["mean_rgb"])
+
+    def test_annotation_becomes_stale_once_when_its_own_pixels_materially_change(self):
+        dark = solid(180, 120, (0, 0, 0))
+        red = with_rectangle(dark, 30, 30, 30, 24, (255, 0, 0))
+        blue = with_rectangle(dark, 30, 30, 30, 24, (0, 0, 255))
+        events = []
+        world, _, _ = self.make_world([red, red, blue, blue], events=events)
+        world.sample_once()
+
+        annotation = world.annotate(bbox=[30, 30, 30, 24], label="AI-owned label", note="temporary")
+        annotated_scene = world.sample_once()
+        stale_scene = world.sample_once()
+        world.sample_once()
+
+        self.assertEqual(annotation["region_id"], "A1")
+        self.assertEqual(annotated_scene["regions"][0]["annotation"]["label"], "AI-owned label")
+        self.assertTrue(stale_scene["regions"][0]["annotation"]["stale"])
+        stale_events = [event for event in events if event.get("type") == "visual_annotation_stale"]
+        self.assertEqual(len(stale_events), 1)
+        self.assertEqual(stale_events[0]["region_id"], "A1")
+
+
+def condition_scene():
+    return {
+        "rev": 12,
+        "stable": True,
+        "stable_for_ms": 900.0,
+        "last_change_rev": 11,
+        "metrics": {"brightness": 60.0, "edge_density": 0.1, "mean_rgb": [30, 40, 50]},
+        "motion": {"score": 0.02},
+        "regions": [
+            {
+                "id": "V7",
+                "signals": {
+                    "brightness": 190.0,
+                    "edge_density": 0.4,
+                    "mean_rgb": [210, 30, 20],
+                    "motion": 0.03,
+                },
+                "last_changed_rev": 11,
+                "stable_for_ms": 450.0,
+                "annotation": {"label": "red warning", "stale": False},
+            }
+        ],
+    }
+
+
+class ConditionTests(unittest.TestCase):
+    def test_each_primitive_reports_its_own_neutral_evidence(self):
+        scene = condition_scene()
+        cases = [
+            ({"stable": {"for_ms": 800}}, True),
+            ({"changed": {"since_rev": 10}}, True),
+            ({"motion": {"gt": 0.01, "region_id": "V7"}}, True),
+            ({"brightness": {"min": 180, "region_id": "V7"}}, True),
+            ({"edge_density": {"gte": 0.3, "region_id": "V7"}}, True),
+            ({"color": {"rgb": [205, 20, 25], "max_distance": 20, "region_id": "V7"}}, True),
+            ({"region_exists": {"region_id": "V7", "annotated": True}}, True),
+            ({"annotation": {"region_id": "V7", "label_contains": "warning", "stale": False}}, True),
+            ({"scene_rev": {"gte": 12}}, True),
+            ({"brightness": {"min": 220, "region_id": "V7"}}, False),
+        ]
+        for expression, expected in cases:
+            with self.subTest(expression=expression):
+                result = evaluate_condition(expression, scene)
+                self.assertEqual(result["satisfied"], expected)
+                self.assertTrue(result["evidence"])
+
+    def test_boolean_composition_and_negation_are_deterministic(self):
+        scene = condition_scene()
+        expression = {
+            "all": [
+                {"scene_rev": {"gte": 12}},
+                {"any": [
+                    {"brightness": {"min": 250, "region_id": "V7"}},
+                    {"not": {"annotation": {"region_id": "V7", "stale": True}}},
+                ]},
+            ]
+        }
+
+        self.assertTrue(evaluate_condition(expression, scene)["satisfied"])
+
+    def test_invalid_or_unbounded_conditions_are_rejected_before_storage(self):
+        invalid = [
+            {"made_up": {}},
+            {"stable": {"for_ms": -1}},
+            {"all": []},
+            {"not": [{"scene_rev": {"gte": 1}}]},
+            {"scene_rev": {"gte": True}},
+            {"motion": {"gt": float("inf")}},
+        ]
+        for expression in invalid:
+            with self.subTest(expression=expression):
+                with self.assertRaises(ValueError):
+                    validate_condition(expression)
+
+        nested = {"scene_rev": {"gte": 1}}
+        for _ in range(10):
+            nested = {"not": nested}
+        with self.assertRaises(ValueError):
+            validate_condition(nested)
+
+
+class VisualConditionWatchTests(unittest.TestCase):
+    def make_world(self, frames, events):
+        clock = FakeClock()
+        world = VisualWorld(
+            FakeCapture(frames),
+            publish=events.append,
+            now_ms=clock.epoch_ms,
+            monotonic=clock.monotonic,
+        )
+        world.configure({
+            "interval_s": 0.2,
+            "analysis_width": 160,
+            "stable_ms": 200.0,
+            "history": 8,
+            "max_regions": 12,
+            "max_watchers": 4,
+        })
+        return world, clock
+
+    def test_one_shot_watch_fires_only_on_false_to_true_transition(self):
+        frame = solid(160, 100, (0, 0, 0))
+        events = []
+        world, clock = self.make_world([frame], events)
+        world.sample_once()
+        watch = world.watch_when(
+            {"stable": {"for_ms": 200}}, once=True, timeout_s=5.0, name="stable scene"
+        )
+
+        clock.now += 0.1
+        world.sample_once()
+        clock.now += 0.3
+        world.sample_once()
+        clock.now += 0.3
+        world.sample_once()
+
+        satisfied = [event for event in events if event.get("type") == "visual_condition"]
+        self.assertEqual(len(satisfied), 1)
+        self.assertEqual(satisfied[0]["watch_id"], watch["watch_id"])
+        self.assertEqual(satisfied[0]["state"], "satisfied")
+
+    def test_stopped_or_timed_out_watch_never_publishes_a_later_match(self):
+        dark = solid(160, 100, (0, 0, 0))
+        events = []
+        world, clock = self.make_world([dark], events)
+        world.sample_once()
+        stopped = world.watch_when(
+            {"brightness": {"min": 250, "region_id": "A9"}}, timeout_s=2.0
+        )
+        world.watch_stop(stopped["watch_id"])
+        timed = world.watch_when({"scene_rev": {"gte": 99}}, timeout_s=0.5)
+        clock.now += 0.6
+        world.sample_once()
+
+        terminal = [
+            event for event in events
+            if event.get("watch_id") in (stopped["watch_id"], timed["watch_id"])
+        ]
+        self.assertEqual(len(terminal), 1)
+        self.assertEqual(terminal[0]["watch_id"], timed["watch_id"])
+        self.assertEqual(terminal[0]["state"], "timeout")
+
+    def test_watch_limit_is_enforced_before_an_expression_is_stored(self):
+        frame = solid(160, 100, (0, 0, 0))
+        world, _ = self.make_world([frame], [])
+        world.sample_once()
+        for index in range(4):
+            world.watch_when({"scene_rev": {"gte": 100 + index}}, timeout_s=10.0)
+        with self.assertRaises(ValueError):
+            world.watch_when({"scene_rev": {"gte": 999}}, timeout_s=10.0)
+
+    def test_fire_if_satisfied_false_waits_for_a_real_false_to_true_transition(self):
+        bright = solid(160, 100, (255, 255, 255))
+        dark = solid(160, 100, (0, 0, 0))
+        events = []
+        world, clock = self.make_world([bright, bright, dark, bright], events)
+        world.sample_once()
+        watch = world.watch_when(
+            {"brightness": {"min": 200}},
+            once=True,
+            timeout_s=5.0,
+            fire_if_satisfied=False,
+        )
+
+        clock.now += 0.2
+        world.sample_once()
+        self.assertFalse([event for event in events if event.get("watch_id") == watch["watch_id"]])
+        clock.now += 0.2
+        world.sample_once()
+        self.assertFalse([event for event in events if event.get("watch_id") == watch["watch_id"]])
+        clock.now += 0.2
+        world.sample_once()
+
+        satisfied = [event for event in events if event.get("watch_id") == watch["watch_id"]]
+        self.assertEqual(len(satisfied), 1)
+        self.assertEqual(satisfied[0]["state"], "satisfied")
 
 
 if __name__ == "__main__":
