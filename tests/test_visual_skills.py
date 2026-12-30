@@ -94,6 +94,9 @@ class VisualSkillManagerTests(unittest.TestCase):
 
         def action_call(params, auto_stage=True):
             self.actions.append((copy.deepcopy(params), bool(auto_stage)))
+            self.world.rev += 10
+            self.world.scene["rev"] = self.world.rev
+            self.world.scene["scene_rev"] = self.world.rev
             return {"ok": True, "job_id": "job-%d" % len(self.actions), "status": "queued"}
 
         def wait_job(job_id, timeout):
@@ -153,7 +156,7 @@ class VisualSkillManagerTests(unittest.TestCase):
                 },
                 {
                     "type": "visual_assert",
-                    "condition": {"stable": {"for_ms": 300}},
+                    "condition": {"changed": {"since_rev": "$last_input_rev", "region_id": "V7"}},
                     "timeout_s": 5.0,
                 },
                 {"type": "sleep", "seconds": 0.01},
@@ -173,6 +176,7 @@ class VisualSkillManagerTests(unittest.TestCase):
         finished = self.manager.status(run["run_id"])
         self.assertEqual(finished["step_count"], 7)
         self.assertEqual(self.world.wait_calls[0]["changed"]["since_rev"], 42)
+        self.assertEqual(self.world.wait_calls[1]["changed"]["since_rev"], 52)
         click = self.actions[0][0]
         self.assertEqual(click["op"], "click")
         self.assertEqual(click["center_of"], [100, 200, 180, 240])

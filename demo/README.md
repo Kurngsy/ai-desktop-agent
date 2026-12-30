@@ -1,0 +1,30 @@
+# Visual Skills Evidence Demo
+
+The demo launches a self-painted Tk window with no useful button automation ID,
+then drives it entirely through the local visual tools:
+
+1. detect the orange control from neutral pixel measurements;
+2. create a manual `A1` region and reannotate it by region ID;
+3. run a visual-click skill whose postcondition is anchored to
+   `$last_input_rev`, brightness and stability;
+4. let a local reflex launch a second note-only skill after the confirmed state
+   remains stable beyond the main skill lifetime;
+5. query both SHA-256 receipts and reannotate `A1` for the confirmed state;
+6. close the showcase and remove all demo definitions.
+
+From `F:\cc\ai-desktop-agent`:
+
+```powershell
+F:\python38\python.exe -B demo\visual_skills_demo.py
+```
+
+To keep the JSON report and final screenshot:
+
+```powershell
+F:\python38\python.exe -B demo\visual_skills_demo.py --artifact-dir F:\cc\ai-desktop-agent\demo-output
+```
+
+The script restores the previous stage configuration and closes the temporary
+showcase even when a step fails. It does not write screenshots unless
+`--artifact-dir` is supplied; the daemon itself always keeps snapshots in
+memory only.

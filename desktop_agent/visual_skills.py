@@ -88,6 +88,29 @@ def _replace_current_revision(value, revision):
     return value
 
 
+def _materialize_revision_refs(value, current_revision, last_input_revision=None):
+    if value == "$current_rev":
+        return int(current_revision)
+    if value == "$last_input_rev":
+        if last_input_revision is None:
+            raise _SkillFailure(
+                "missing_last_input_revision",
+                "$last_input_rev is only available after an input step",
+            )
+        return int(last_input_revision)
+    if isinstance(value, list):
+        return [
+            _materialize_revision_refs(item, current_revision, last_input_revision)
+            for item in value
+        ]
+    if isinstance(value, dict):
+        return {
+            key: _materialize_revision_refs(item, current_revision, last_input_revision)
+            for key, item in value.items()
+        }
+    return value
+
+
 class VisualSkillManager:
     def __init__(
         self,
@@ -199,7 +222,7 @@ class VisualSkillManager:
         normalized["type"] = kind
         if kind in ("visual_wait", "visual_assert"):
             condition = normalized.get("condition")
-            validate_condition(_replace_current_revision(condition, 0))
+            validate_condition(_materialize_revision_refs(condition, 0, 0))
             normalized.setdefault("timeout_s", 10.0)
             normalized["timeout_s"] = _finite_number(
                 normalized["timeout_s"], "%s.timeout_s" % kind, 0.01, 86400.0
@@ -522,6 +545,7 @@ class VisualSkillManager:
             "postconditions": [],
             "confirming_postcondition": None,
             "last_input_step": None,
+            "last_input_rev": None,
         }
         stage_params = {"allow_foreground_takeover": bool(allow_takeover)}
         try:
@@ -542,22 +566,29 @@ class VisualSkillManager:
                             details={"execution_stage": entered_status},
                         )
                     entered = True
+                pending_input_rev = None
+                if step["type"] in ("action", "visual_click"):
+                    scene = world.brief(max_regions=1, include_annotations=False)
+                    pending_input_rev = int(scene.get("rev", scene.get("scene_rev", 0)) or 0)
                 result = self._execute_step(
-                    run, definition, step, bindings, world, stop_event
+                    run, definition, step, bindings, world, stop_event,
+                    evidence.get("last_input_rev"),
                 )
                 if step["type"] in ("action", "visual_click"):
+                    evidence["last_input_rev"] = pending_input_rev
                     evidence["last_input_step"] = index
                     evidence["confirming_postcondition"] = None
                     evidence["inputs"].append({
                         "step_index": index,
                         "type": step["type"],
                         "job_id": result.get("job_id"),
+                        "start_rev": pending_input_rev,
                         "clean": self._input_result_clean(result),
                     })
                 elif step["type"] == "visual_assert":
                     assertion = {
                         "step_index": index,
-                        "condition": copy.deepcopy(step["condition"]),
+                        "condition": copy.deepcopy(result.get("materialized_condition") or step["condition"]),
                         "scene_rev": result.get("scene_rev"),
                         "evidence": copy.deepcopy(result.get("evidence")),
                         "after_last_input": (
@@ -667,9 +698,13 @@ class VisualSkillManager:
             )
         return matches[0]
 
-    def _execute_visual_wait(self, step, world, stop_event):
+    def _execute_visual_wait(self, step, world, stop_event, last_input_rev=None):
         scene = world.brief(max_regions=1, include_annotations=False)
-        condition = _replace_current_revision(step["condition"], scene.get("rev", scene.get("scene_rev", 0)))
+        condition = _materialize_revision_refs(
+            step["condition"],
+            scene.get("rev", scene.get("scene_rev", 0)),
+            last_input_rev,
+        )
         validate_condition(condition)
         deadline = self.monotonic() + float(step["timeout_s"])
         while True:
@@ -690,6 +725,7 @@ class VisualSkillManager:
                 result = {
                     "scene_rev": result.get("scene_rev"),
                     "evidence": copy.deepcopy(result.get("evidence")),
+                    "materialized_condition": copy.deepcopy(condition),
                 }
                 if step["type"] == "visual_assert":
                     result["assertion_satisfied"] = True
@@ -732,10 +768,14 @@ class VisualSkillManager:
             "result": copy.deepcopy(nested_result or job.get("result")),
         }
 
-    def _execute_step(self, run, definition, step, bindings, world, stop_event):
+    def _execute_step(
+        self, run, definition, step, bindings, world, stop_event, last_input_rev=None
+    ):
         kind = step["type"]
         if kind in ("visual_wait", "visual_assert"):
-            return self._execute_visual_wait(step, world, stop_event)
+            return self._execute_visual_wait(
+                step, world, stop_event, last_input_rev=last_input_rev
+            )
         if kind == "visual_click":
             region = self._select_region(world, step)
             if float(region.get("stable_for_ms", 0.0)) < float(step["require_stable_ms"]):

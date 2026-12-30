@@ -102,6 +102,15 @@ $p | & F:\python38\python.exe -B agent.py snapshot --stdin
 
 0.8.0 将证据等级固化为运行规则：含真实输入的技能默认必须在最后一次输入后声明 `visual_assert`，否则定义被拒绝；可选 `require_confirmation:false` 只能得到 `unverified`。每次运行都会生成带 SHA-256 的本地回执，明确记录 confirmed/unverified/failed、等级、输入遥测清洁度和成功后置条件。
 
+可直接运行一条命令的端到端演示：
+
+```powershell
+cd F:\cc\ai-desktop-agent
+F:\python38\python.exe -B demo\visual_skills_demo.py --artifact-dir F:\cc\ai-desktop-agent\demo-output
+```
+
+演示会在自绘、无可用按钮语义的 Tk 窗口中完成视觉识别、手工区域重标注、带证据的技能点击、3 秒稳定后的本地反射、双 SHA-256 回执和最终状态重标注。脚本自动关闭窗口、撤销技能/反射和视觉线程并恢复 stage 配置。详见 [demo/README.md](demo/README.md)。
+
 这套视觉层不接管鼠标键盘，也不依赖 Prism 的 DOM。当前精简版 Prism 的顶部计时岛和底部用量胶囊会产生局部小变化，应按实际关注区域观察，不能把全窗口完全静止当成所有任务的前置条件。
 
 ### `action` / `wait`

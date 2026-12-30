@@ -232,8 +232,8 @@ batch 最后步骤应有 `expect`。支持 `$eq/$ne/$exists/$in/$contains/$gt/$g
 
 | `type` | 作用 |
 |---|---|
-| `visual_wait` | 等待一个 Visual Memory 条件；`"$current_rev"` 在执行该步时替换为当前场景修订 |
-| `visual_assert` | 输入之后声明的机器后置条件；满足时成为本次运行的确认证据 |
+| `visual_wait` | 等待一个 Visual Memory 条件；`"$current_rev"` 为该步开始时的场景修订 |
+| `visual_assert` | 输入之后声明的机器后置条件；可用 `"$last_input_rev"` 锚定最后一次输入之前的修订 |
 | `visual_click` | 按 `region_id` 或未失效的 `annotation_label` 找到唯一区域，以当前屏幕包围框中心执行真实点击 |
 | `visual_annotate` | 给当前 `region_id` 写入 AI 自己的标注 |
 | `action` | 执行已有 action 参数；不能覆盖 stage |
@@ -253,7 +253,7 @@ batch 最后步骤应有 `expect`。支持 `$eq/$ne/$exists/$in/$contains/$gt/$g
       {"type":"visual_click","annotation_label":"Submit","require_stable_ms":300},
       {"type":"visual_annotate","region_id":"V7","label":"submitted by this AI"},
       {"type":"action","params":{"op":"key","combo":"enter"}},
-      {"type":"visual_assert","condition":{"stable":{"for_ms":300}},"timeout_s":8},
+      {"type":"visual_assert","condition":{"all":[{"changed":{"since_rev":"$last_input_rev"}},{"stable":{"for_ms":300}}]},"timeout_s":8},
       {"type":"emit","payload":{"sequence":"finished"}}
     ]
   }
@@ -271,6 +271,8 @@ batch 最后步骤应有 `expect`。支持 `$eq/$ne/$exists/$in/$contains/$gt/$g
 证据规则由代码强制：定义包含 `action` 或 `visual_click` 时，`require_confirmation` 默认 true，必须在最后一次输入步骤之后存在 `visual_assert`，否则定义阶段拒绝。只有显式传 `require_confirmation:false` 才允许无后置条件运行，此时最多为 `unverified`。
 
 每次运行返回 `verification`：`status` 为 `confirmed/unverified/failed`，`level` 0–3，另含 `domain`、`inputs_executed`、`clean_inputs`、`last_input_step`、成功后的 `postcondition` 与 `basis`。等级含义：0 无有效证据；1 仅派发/尝试；2 输入执行且遥测清洁但缺少最终后置条件；3 本机确定性步骤完成，或有清洁输入且最后一次输入之后的后置条件成功。任意后续输入都会使之前的 postcondition 失效。
+
+`$last_input_rev` 在实际输入派发前读取当前场景修订，并在后续 `visual_wait/visual_assert` 中解析为该数值。它随输入证据和回执一起保存，使 `changed(since_rev="$last_input_rev")` 能直接证明变化发生在最后一次真实输入之后；在没有已执行输入时使用它会以 `missing_last_input_revision` 失败。
 
 每次运行生成 `receipt`：包含技能 revision、定义 SHA-256、验证摘要、输入 job 证据、全部 postcondition 和 stage 退出结果，并写入 `runtime/visual_skill_receipts.json`。`visual_skill_receipts` 可按 `run_id` 或最近记录查询；它是本机执行证据，不代表模型对业务语义的独立确认。
 

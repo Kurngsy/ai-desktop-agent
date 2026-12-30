@@ -16,6 +16,12 @@
   outcome. Query with `visual_skill_receipts`.
 - Reflex `fired` events explicitly remain `unverified` launch evidence; outcome
   confirmation comes only from the launched skill's own verification.
+- Skill conditions can anchor to `$last_input_rev`, retaining the pre-input
+  revision so `changed` postconditions can prove a transition caused after the
+  last real input.
+- Added the one-command Tk showcase under `demo/` covering visual discovery,
+  manual reannotation, confirmed input, delayed local reflex and evidence
+  receipts, with optional JSON report and screenshot artifacts.
 
 ## 0.7.0 - 2026-12-30
 
