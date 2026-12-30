@@ -222,6 +222,50 @@ batch 最后步骤应有 `expect`。支持 `$eq/$ne/$exists/$in/$contains/$gt/$g
 
 视觉世界在后台低优先级运行，交互请求、动作和 watcher 活跃时让出资源；空闲时几何退避。条件匹配只说明测得事实成立，最终语义仍应结合快照判断。
 
+### Local Visual Skills
+
+视觉技能是由调用 AI 编写的确定性步骤列表，daemon 内不调用任何模型。定义持久化到 `runtime/visual_skills.json`；最多 64 个技能，每个最多 32 步；同一时间只运行一个技能。
+
+支持的步骤：
+
+| `type` | 作用 |
+|---|---|
+| `visual_wait` | 等待一个 Visual Memory 条件；`"$current_rev"` 在执行该步时替换为当前场景修订 |
+| `visual_click` | 按 `region_id` 或未失效的 `annotation_label` 找到唯一区域，以当前屏幕包围框中心执行真实点击 |
+| `visual_annotate` | 给当前 `region_id` 写入 AI 自己的标注 |
+| `action` | 执行已有 action 参数；不能覆盖 stage |
+| `sleep` | 0–30 秒可中断等待 |
+| `emit` | 发布不超过 4 KiB 的 `visual_skill_note` 事件 |
+
+示例：
+
+```json
+{
+  "method":"visual_skill_define",
+  "params":{
+    "name":"wait-change-and-click-submit",
+    "description":"AI-defined visual sequence",
+    "steps":[
+      {"type":"visual_wait","condition":{"changed":{"since_rev":"$current_rev","region_id":"V7"}},"timeout_s":5},
+      {"type":"visual_click","annotation_label":"Submit","require_stable_ms":300},
+      {"type":"visual_annotate","region_id":"V7","label":"submitted by this AI"},
+      {"type":"action","params":{"op":"key","combo":"enter"}},
+      {"type":"emit","payload":{"sequence":"finished"}}
+    ]
+  }
+}
+```
+
+运行：
+
+```json
+{"method":"visual_skill_run","params":{"name":"wait-change-and-click-submit","bindings":{"window_hwnd":12345}}}
+```
+
+`bindings.window_hwnd` 用于给 live-region 点击和缺少窗口句柄的 action 绑定目标。技能在首次遇到输入步骤时进入一次执行阶段、结束时返回一次思考阶段；在它之前的 `visual_wait`/`sleep` 不占用交互阶段。所有输入仍走串行的真实 action job。任一步遇到草稿修订、动作干扰、条件超时、区域缺失/歧义、稳定性不足或输入失败都会停止剩余步骤并发布 `visual_skill_run(state:"failed")`；`visual_skill_stop` 可中断等待中的运行。结束返回思考阶段失败也会使整次运行记为 `stage_exit_failed`。
+
+管理接口：`visual_skill_list`、`visual_skill_get`、`visual_skill_delete`、`visual_skill_status`、`visual_skill_stop`。运行过程另以 `visual_skill_note` 和最终 `visual_skill_run` 事件发布。
+
 ## 11. 干扰与长期运行
 
 - `foreground_not_target`、`target_obscured_at_point`、`pointer_off_target`、`window_state_changed`：不连续重试，先重新观察再决定。
@@ -250,4 +294,5 @@ batch 最后步骤应有 `expect`。支持 `$eq/$ne/$exists/$in/$contains/$gt/$g
 | 草稿 | `configure_draft_monitor,draft_status,wait_draft,acknowledge_draft` |
 | Watcher | `watch_start,watch_reference,watch_verify,watch_status,watch_stop,wait_watch,events` |
 | 视觉 | `visual_start,visual_stop,visual_status,visual_brief,visual_inspect,visual_diff,visual_annotate,visual_unannotate,visual_watch_when,visual_watch_status,visual_watch_stop,visual_wait,visual_clear` |
+| 视觉技能 | `visual_skill_define,visual_skill_list,visual_skill_get,visual_skill_delete,visual_skill_run,visual_skill_status,visual_skill_stop` |
 | 上下文 | `configure_context,get_context` |

@@ -36,6 +36,11 @@ except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
     from visual_world import VisualWorld
 
 try:
+    from desktop_agent.visual_skills import VisualSkillManager
+except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
+    from visual_skills import VisualSkillManager
+
+try:
     from desktop_agent.clipboard_safety import (
         ClipboardSafetyError,
         finish_clipboard_text,
@@ -113,7 +118,7 @@ BASE.user32.SetWindowPlacement.restype = wintypes.BOOL
 
 DEFAULT_PORT = 17832
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 WINDOW_HINT_LIMIT = 20
 MAX_FINGERPRINT_CELLS = 4096
 MAX_RETAINED_FINISHED_JOBS = 500
@@ -143,6 +148,13 @@ DRAFT_ACTIVITY_EXEMPT_METHODS = frozenset((
     "visual_watch_stop",
     "visual_wait",
     "visual_clear",
+    "visual_skill_define",
+    "visual_skill_list",
+    "visual_skill_get",
+    "visual_skill_delete",
+    "visual_skill_run",
+    "visual_skill_status",
+    "visual_skill_stop",
     "configure_context",
     "configure_draft_monitor",
     "acknowledge_draft",
@@ -2013,6 +2025,19 @@ class AgentDaemon:
         self.visual_lock = threading.RLock()
         self.visual_world = None
         self.visual_config = {}
+        self.visual_skill_manager = VisualSkillManager(
+            world_provider=lambda: self.visual_world,
+            action_call=lambda params, auto_stage=True: self.action(
+                params, _rpc_auto_stage=bool(auto_stage)
+            ),
+            wait_job=self.wait_job,
+            enter_stage=lambda params: self.execution_stage(params),
+            exit_stage=lambda params: self.thinking_stage(params),
+            draft_check=self._draft_check,
+            publish=self.events.publish,
+            runtime_path=self.runtime_dir / "visual_skills.json",
+            serialize_error=serialize_error,
+        )
         self.workspace_follower_lock = threading.RLock()
         self.workspace_follower = None
         self.workspace_follower_config = {}
@@ -2693,6 +2718,7 @@ class AgentDaemon:
         ):
             if key in params:
                 config[key] = params[key]
+        self.visual_skill_manager.stop()
         previous = self._stop_visual_world()
         world = self._create_visual_world(config)
         with self.visual_lock:
@@ -2718,6 +2744,7 @@ class AgentDaemon:
         return world
 
     def visual_stop(self, params=None):
+        self.visual_skill_manager.stop()
         stopped = self._stop_visual_world()
         if stopped is None:
             stopped = {
@@ -2838,6 +2865,50 @@ class AgentDaemon:
                 self.visual_world = None
                 self.visual_config = {}
         return {"ok": True, "visual_world": result}
+
+    def visual_skill_define(self, params):
+        return {"ok": True, "skill": self.visual_skill_manager.define(params)}
+
+    def visual_skill_list(self, params=None):
+        return {"ok": True, **self.visual_skill_manager.list()}
+
+    def visual_skill_get(self, params):
+        name = params.get("name")
+        if not name:
+            raise ValueError("visual_skill_get requires name")
+        return {"ok": True, "skill": self.visual_skill_manager.get(str(name))}
+
+    def visual_skill_delete(self, params):
+        name = params.get("name")
+        if not name:
+            raise ValueError("visual_skill_delete requires name")
+        return {"ok": True, **self.visual_skill_manager.delete(str(name))}
+
+    def visual_skill_run(self, params):
+        name = params.get("name")
+        if not name:
+            raise ValueError("visual_skill_run requires name")
+        run = self.visual_skill_manager.run(
+            str(name),
+            bindings=params.get("bindings") or {},
+            allow_foreground_takeover=bool(params.get("allow_foreground_takeover", False)),
+        )
+        return {"ok": True, "run": run}
+
+    def visual_skill_status(self, params=None):
+        params = params or {}
+        run_id = params.get("run_id")
+        if run_id is not None:
+            return {"ok": True, "run": self.visual_skill_manager.status(str(run_id))}
+        return {"ok": True, "visual_skills": self.visual_skill_manager.status()}
+
+    def visual_skill_stop(self, params=None):
+        params = params or {}
+        run_id = params.get("run_id")
+        result = self.visual_skill_manager.stop(
+            str(run_id) if run_id is not None else None
+        )
+        return {"ok": True, "stopped_run": result}
 
     def _context_capture_enabled(self, params):
         if params.get("context_capture") is False:
@@ -3365,7 +3436,6 @@ class AgentDaemon:
                 if transition_delta["material"]:
                     transition_observed = True
             if metrics["loading_candidate"]:
-                transition_observed = True
                 skipped_loading_frames += 1
                 ready_streak = 0
                 ready_streak_started_at = None
@@ -5603,6 +5673,7 @@ class AgentDaemon:
             "workspace_follower": self.workspace_follower_status(),
             "context": context_state,
             "visual_world": self.visual_status()["visual_world"],
+            "visual_skills": self.visual_skill_manager.status(),
             "events_next": self.events.next_id,
         }
 
@@ -5624,7 +5695,13 @@ class AgentDaemon:
                 ),
                 "wait_ready": (
                     "a prior same-window same-ROI snapshot requires observed "
-                    "transition evidence before ready"
+                    "transition evidence from a real visual change before ready; "
+                    "loading-like appearance alone is not transition evidence"
+                ),
+                "visual_skills": (
+                    "AI-authored bounded deterministic step lists; one active run, "
+                    "one execution/thinking stage cycle around input steps, and "
+                    "existing draft, action serialization and interference checks apply"
                 ),
                 "window_policy": (
                     "prepare_window resolves and binds a target, preserves a valid "
@@ -5711,6 +5788,20 @@ class AgentDaemon:
             return self.visual_wait(params)
         if method == "visual_clear":
             return self.visual_clear(params)
+        if method == "visual_skill_define":
+            return self.visual_skill_define(params)
+        if method == "visual_skill_list":
+            return self.visual_skill_list(params)
+        if method == "visual_skill_get":
+            return self.visual_skill_get(params)
+        if method == "visual_skill_delete":
+            return self.visual_skill_delete(params)
+        if method == "visual_skill_run":
+            return self.visual_skill_run(params)
+        if method == "visual_skill_status":
+            return self.visual_skill_status(params)
+        if method == "visual_skill_stop":
+            return self.visual_skill_stop(params)
         if method == "configure_draft_monitor":
             return self.configure_draft_monitor(params)
         if method == "configure_workspace_follower":
@@ -6032,6 +6123,7 @@ class AgentDaemon:
             self.server.shutdown()
 
     def close(self):
+        self.visual_skill_manager.shutdown()
         self._stop_visual_world()
         with self.workspace_follower_lock:
             self._stop_workspace_follower_locked()

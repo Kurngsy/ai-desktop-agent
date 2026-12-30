@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.6.0 - 2026-12-30
+
+- Added persistent AI-authored local visual skills. The daemon stores bounded
+  deterministic step lists and executes them asynchronously without any model
+  call inside the runner.
+- Supported skill steps are `visual_wait`, live-region `visual_click` by region
+  id or active annotation label, `visual_annotate`, raw `action`, `sleep` and
+  event `emit`. `$current_rev` can anchor waits to the revision at step start.
+- A skill run enters the execution stage once and returns to the thinking
+  stage once even when it contains several actions. Input still passes through
+  the existing serialized job, draft-intervention, foreground, interference and
+  telemetry checks.
+- Added `visual_skill_define/list/get/delete/run/status/stop`. Definitions are
+  capped at 64 skills and 32 steps each, persist in
+  `runtime/visual_skills.json`, and only one run may be active at a time.
+- Fixed `wait_ready` transition evidence so an unchanged loading-like dark
+  frame no longer reports `transition_observed:true` without an actual visual
+  change.
+
 ## 0.5.0 - 2026-12-30
 
 - RPC `action`/`act` calls now receive a per-job automatic
