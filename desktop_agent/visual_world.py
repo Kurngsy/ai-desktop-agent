@@ -1077,6 +1077,15 @@ class VisualWorld:
             return scene
 
     def inspect(self, region_id=None, bbox=None, max_width=960, quality=72, image_format="JPEG", include_image=True):
+        max_width = int(max_width)
+        quality = int(quality)
+        if max_width < 0 or max_width > 8192:
+            raise ValueError("max_width must be between 0 and 8192")
+        if quality < 1 or quality > 100:
+            raise ValueError("quality must be between 1 and 100")
+        image_format = str(image_format).upper()
+        if image_format not in ("JPEG", "PNG"):
+            raise ValueError("format must be JPEG or PNG")
         with self.lock:
             if self.current_frame is None or self.current_scene is None:
                 raise ValueError("visual world has not captured a scene yet")
@@ -1264,6 +1273,11 @@ class VisualWorld:
         with self.lock:
             removed = self.annotations.pop(region_id, None)
             if self.current_scene is not None:
+                if removed is not None and removed.get("manual_bbox"):
+                    self.current_scene["regions"] = [
+                        region for region in self.current_scene.get("regions", [])
+                        if region.get("id") != region_id
+                    ]
                 self.current_scene["annotations"] = [
                     self._annotation_public(annotation) for annotation in self.annotations.values()
                 ]

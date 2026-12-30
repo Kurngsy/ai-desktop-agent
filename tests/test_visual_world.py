@@ -224,6 +224,20 @@ class VisualWorldMemoryTests(unittest.TestCase):
         self.assertFalse(result["file_written"])
         self.assertTrue(result["metrics"]["mean_rgb"])
 
+    def test_inspect_validates_image_exports_before_encoding(self):
+        world, _, _ = self.make_world([solid(180, 120, (0, 0, 0))])
+        world.sample_once()
+        invalid = (
+            {"quality": 0},
+            {"quality": 101},
+            {"max_width": -1},
+            {"max_width": 8193},
+        )
+        for options in invalid:
+            with self.subTest(options=options):
+                with self.assertRaises(ValueError):
+                    world.inspect(bbox=[1, 1, 10, 10], **options)
+
     def test_annotation_becomes_stale_once_when_its_own_pixels_materially_change(self):
         dark = solid(180, 120, (0, 0, 0))
         red = with_rectangle(dark, 30, 30, 30, 24, (255, 0, 0))
@@ -284,6 +298,40 @@ class VisualWorldMemoryTests(unittest.TestCase):
 
         region = next(item for item in refreshed["regions"] if item["id"] == created["region_id"])
         self.assertEqual(region["bbox"][:2], [330, 230])
+
+    def test_unannotating_manual_box_removes_synthetic_region_immediately(self):
+        world, _, _ = self.make_world([solid(180, 120, (0, 0, 0))])
+        world.sample_once()
+        annotation = world.annotate(bbox=[20, 20, 30, 20], label="temporary")
+        before = world.brief()
+
+        removed = world.unannotate(annotation["region_id"])
+        after = world.brief()
+        missing = evaluate_condition(
+            {"region_exists": {"region_id": annotation["region_id"]}}, after
+        )
+
+        self.assertTrue(any(region["id"] == annotation["region_id"] for region in before["regions"]))
+        self.assertTrue(removed["removed"])
+        self.assertFalse(any(region["id"] == annotation["region_id"] for region in after["regions"]))
+        self.assertFalse(missing["satisfied"])
+
+    def test_candidate_annotation_is_not_transferred_to_different_far_region(self):
+        dark = solid(180, 120, (0, 0, 0))
+        red = with_rectangle(dark, 24, 24, 30, 24, (255, 0, 0))
+        blue = with_rectangle(dark, 126, 72, 30, 24, (0, 0, 255))
+        world, clock, _ = self.make_world([red, blue])
+        first = world.sample_once()
+        old_id = first["regions"][0]["id"]
+        world.annotate(region_id=old_id, label="old red")
+        clock.now += 0.3
+
+        second = world.sample_once()
+
+        old_annotations = [item for item in second["annotations"] if item["region_id"] == old_id]
+        self.assertEqual(len(old_annotations), 1)
+        self.assertTrue(old_annotations[0]["stale"])
+        self.assertFalse(any(region.get("annotation") for region in second["regions"]))
 
     def test_annotation_count_is_hard_bounded(self):
         frame = solid(180, 120, (0, 0, 0))

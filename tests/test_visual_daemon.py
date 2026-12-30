@@ -144,6 +144,32 @@ class VisualDaemonTests(unittest.TestCase):
             })
         self.assertEqual(self.daemon.visual_world.status()["active_watchers"], 0)
 
+    def test_visual_wait_and_clear_stop_the_resident_world_through_rpc(self):
+        self.install_fake_world([solid(160, 100, (0, 0, 0))])
+        self.daemon.handle({
+            "method": "visual_start",
+            "params": {"region": [0, 0, 160, 100], "interval_s": 0.05},
+        })
+        self.assertTrue(self.wait_until(lambda: self.daemon.visual_world.status()["scene_rev"] is not None))
+        revision = self.daemon.visual_world.status()["scene_rev"]
+
+        waited = self.daemon.handle({
+            "method": "visual_wait",
+            "params": {
+                "expr": {"scene_rev": {"gte": revision + 2}},
+                "timeout_s": 2.0,
+            },
+        })
+        cleared = self.daemon.handle({
+            "method": "visual_clear",
+            "params": {"restart": False},
+        })
+        status = self.daemon.handle({"method": "visual_status", "params": {}})
+
+        self.assertTrue(waited["satisfied"])
+        self.assertFalse(cleared["visual_world"]["running"])
+        self.assertFalse(status["configured"])
+
     def test_status_and_close_report_and_stop_the_resident_world(self):
         self.install_fake_world([solid(160, 100, (0, 0, 0))])
         self.daemon.handle({
