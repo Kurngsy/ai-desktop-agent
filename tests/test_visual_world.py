@@ -262,6 +262,51 @@ class VisualWorldMemoryTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     world.inspect(bbox=[1, 1, 10, 10], **options)
 
+    def test_timeline_keyframe_and_contact_sheet_preserve_change_order(self):
+        dark = solid(180, 120, (0, 0, 0))
+        changed = with_rectangle(dark, 30, 30, 40, 30, (255, 255, 255))
+        changed_again = with_rectangle(dark, 70, 30, 40, 30, (255, 255, 255))
+        world, clock, _ = self.make_world([dark, dark, changed, changed, changed_again], history=16)
+        for _ in range(5):
+            world.sample_once()
+            clock.now += 0.3
+
+        timeline = world.timeline(since_rev=1, limit=20)
+        keyframe = world.keyframe(rev=3, max_width=180, quality=70)
+        sheet = world.contact_sheet(since_rev=1, max_frames=4, columns=2, cell_width=120)
+
+        self.assertGreaterEqual(len(timeline["frames"]), 2)
+        self.assertTrue(any(frame["changes"] for frame in timeline["frames"]))
+        self.assertEqual(keyframe["baseline_rev"], 3)
+        self.assertTrue(keyframe["image"].startswith("data:image/jpeg;base64,"))
+        self.assertGreaterEqual(len(sheet["frames"]), 2)
+        self.assertTrue(sheet["image"].startswith("data:image/jpeg;base64,"))
+        self.assertEqual(
+            [frame["rev"] for frame in sheet["frames"]],
+            sorted(frame["rev"] for frame in sheet["frames"]),
+        )
+        sheet_revs = [frame["rev"] for frame in sheet["frames"]]
+        self.assertTrue(any(frame["change_count"] > 0 for frame in sheet["frames"]))
+        self.assertTrue(any(frame["change_count"] == 0 for frame in sheet["frames"]))
+
+    def test_focus_ranks_ai_annotations_changes_and_motion_without_semantics(self):
+        dark = solid(180, 120, (0, 0, 0))
+        changed = with_rectangle(dark, 30, 30, 40, 30, (255, 255, 255))
+        world, clock, _ = self.make_world([changed, changed])
+        scene = world.sample_once()
+        region_id = scene["regions"][0]["id"]
+        world.annotate(region_id=region_id, label="AI important region")
+        clock.now += 0.3
+        world.sample_once()
+
+        focus = world.focus(max_regions=5)
+
+        self.assertTrue(focus["focus_regions"])
+        first = focus["focus_regions"][0]
+        self.assertEqual(first["id"], region_id)
+        self.assertIn("ai_annotation", first["reasons"])
+        self.assertIn("priority_score", first)
+
     def test_annotation_becomes_stale_once_when_its_own_pixels_materially_change(self):
         dark = solid(180, 120, (0, 0, 0))
         red = with_rectangle(dark, 30, 30, 30, 24, (255, 0, 0))

@@ -46,6 +46,11 @@ except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
     from visual_reflexes import VisualReflexManager
 
 try:
+    from desktop_agent.visual_maps import VisualMapStore
+except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
+    from visual_maps import VisualMapStore
+
+try:
     from desktop_agent.clipboard_safety import (
         ClipboardSafetyError,
         finish_clipboard_text,
@@ -153,6 +158,15 @@ DRAFT_ACTIVITY_EXEMPT_METHODS = frozenset((
     "visual_watch_stop",
     "visual_wait",
     "visual_clear",
+    "visual_focus",
+    "visual_timeline",
+    "visual_keyframe",
+    "visual_contact_sheet",
+    "visual_map_save",
+    "visual_map_load",
+    "visual_map_list",
+    "visual_map_get",
+    "visual_map_delete",
     "visual_skill_define",
     "visual_skill_list",
     "visual_skill_get",
@@ -2057,6 +2071,7 @@ class AgentDaemon:
             publish=self.events.publish,
             runtime_path=self.runtime_dir / "visual_reflexes.json",
         )
+        self.visual_map_store = VisualMapStore(self.runtime_dir / "visual_maps.json")
         self.workspace_follower_lock = threading.RLock()
         self.workspace_follower = None
         self.workspace_follower_config = {}
@@ -2808,6 +2823,71 @@ class AgentDaemon:
             include_annotations=bool(params.get("include_annotations", True)),
         )
         return {"ok": True, **result}
+
+    def visual_focus(self, params):
+        result = self._require_visual_world().focus(
+            max_regions=int(params.get("max_regions", 8))
+        )
+        return {"ok": True, **result}
+
+    def visual_timeline(self, params):
+        result = self._require_visual_world().timeline(
+            since_rev=int(params.get("since_rev", 0)),
+            limit=int(params.get("limit", 100)),
+        )
+        return {"ok": True, **result}
+
+    def visual_keyframe(self, params):
+        result = self._require_visual_world().keyframe(
+            rev=params.get("rev"),
+            max_width=int(params.get("max_width", 960)),
+            quality=int(params.get("quality", 65)),
+            image_format=str(params.get("format", "JPEG")).upper(),
+        )
+        return {"ok": True, **result}
+
+    def visual_contact_sheet(self, params):
+        result = self._require_visual_world().contact_sheet(
+            since_rev=int(params.get("since_rev", 0)),
+            max_frames=int(params.get("max_frames", 12)),
+            columns=int(params.get("columns", 4)),
+            cell_width=int(params.get("cell_width", 240)),
+            quality=int(params.get("quality", 65)),
+        )
+        return {"ok": True, **result}
+
+    def visual_map_save(self, params):
+        name = params.get("name")
+        if not name:
+            raise ValueError("visual_map_save requires name")
+        result = self.visual_map_store.save(
+            str(name),
+            self._require_visual_world(),
+            description=params.get("description", ""),
+        )
+        return {"ok": True, "map": result}
+
+    def visual_map_load(self, params):
+        name = params.get("name")
+        if not name:
+            raise ValueError("visual_map_load requires name")
+        result = self.visual_map_store.load(str(name), self._require_visual_world())
+        return {"ok": True, **result}
+
+    def visual_map_list(self, params=None):
+        return {"ok": True, **self.visual_map_store.list()}
+
+    def visual_map_get(self, params):
+        name = params.get("name")
+        if not name:
+            raise ValueError("visual_map_get requires name")
+        return {"ok": True, "map": self.visual_map_store.get(str(name))}
+
+    def visual_map_delete(self, params):
+        name = params.get("name")
+        if not name:
+            raise ValueError("visual_map_delete requires name")
+        return {"ok": True, **self.visual_map_store.delete(str(name))}
 
     def visual_inspect(self, params):
         result = self._require_visual_world().inspect(
@@ -5759,6 +5839,7 @@ class AgentDaemon:
             "workspace_follower": self.workspace_follower_status(),
             "context": context_state,
             "visual_world": self.visual_status()["visual_world"],
+            "visual_maps": self.visual_map_store.list(),
             "visual_skills": self.visual_skill_manager.status(),
             "visual_reflexes": self.visual_reflex_manager.status(),
             "events_next": self.events.next_id,
@@ -5801,6 +5882,14 @@ class AgentDaemon:
                     "input; best-effort overrides are unverified; confirmed requires "
                     "a qualifying postcondition or local-only deterministic completion; "
                     "receipts are SHA-256 hashed and persisted locally"
+                ),
+                "visual_maps": (
+                    "persistent AI-authored labels, normalized geometry and appearance "
+                    "signatures only; no screenshots or raw pixels are stored"
+                ),
+                "temporal_visual_memory": (
+                    "timeline/keyframes/contact sheets come from the bounded in-memory "
+                    "scene ring; expired revisions are reported rather than fabricated"
                 ),
                 "window_policy": (
                     "prepare_window resolves and binds a target, preserves a valid "
@@ -5869,6 +5958,24 @@ class AgentDaemon:
             return self.visual_status(params)
         if method == "visual_brief":
             return self.visual_brief(params)
+        if method == "visual_focus":
+            return self.visual_focus(params)
+        if method == "visual_timeline":
+            return self.visual_timeline(params)
+        if method == "visual_keyframe":
+            return self.visual_keyframe(params)
+        if method == "visual_contact_sheet":
+            return self.visual_contact_sheet(params)
+        if method == "visual_map_save":
+            return self.visual_map_save(params)
+        if method == "visual_map_load":
+            return self.visual_map_load(params)
+        if method == "visual_map_list":
+            return self.visual_map_list(params)
+        if method == "visual_map_get":
+            return self.visual_map_get(params)
+        if method == "visual_map_delete":
+            return self.visual_map_delete(params)
         if method == "visual_inspect":
             return self.visual_inspect(params)
         if method == "visual_diff":

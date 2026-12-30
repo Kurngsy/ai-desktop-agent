@@ -337,6 +337,23 @@ class VisualSkillManagerTests(unittest.TestCase):
         self.assertEqual(receipts["receipts"][0]["verification"]["status"], "confirmed")
         self.assertEqual(receipts["receipts"][0]["sha256"], finished["receipt"]["sha256"])
 
+    def test_run_ids_do_not_collide_with_persisted_receipts_after_restart(self):
+        self.manager.define({
+            "name": "local-note",
+            "steps": [{"type": "emit", "payload": {"ok": True}}],
+        })
+        first = self.manager.run("local-note")
+        self.assertTrue(self.wait_for(lambda: self.manager.status(first["run_id"])["status"] == "completed"))
+        self.manager.shutdown()
+        self.manager = self.make_manager()
+        second = self.manager.run("local-note")
+        self.assertTrue(self.wait_for(lambda: self.manager.status(second["run_id"])["status"] == "completed"))
+
+        receipt = self.manager.receipts(second["run_id"])
+        self.assertNotEqual(first["run_id"], second["run_id"])
+        self.assertEqual(receipt["run_id"], second["run_id"])
+        self.assertEqual(receipt["receipt_id"], "vr-" + second["run_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

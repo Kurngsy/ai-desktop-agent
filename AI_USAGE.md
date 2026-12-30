@@ -219,10 +219,24 @@ batch 最后步骤应有 `expect`。支持 `$eq/$ne/$exists/$in/$contains/$gt/$g
 | `visual_annotate` / `visual_unannotate` | 给稳定区域添加或删除 AI 语义标签；区域外观变化后标签变为 stale |
 | `visual_watch_when` / `visual_wait` | 用稳定性、运动、亮度、边缘、颜色距离、annotation 状态等组合条件等待事件 |
 | `visual_watch_status` / `visual_watch_stop` / `visual_clear` | 管理事件和清空内存 |
+| `visual_focus` | 只按 AI 标注、近期变化、运动、边缘和稳定性排序候选注视区域，不解释语义 |
+| `visual_timeline` / `visual_keyframe` / `visual_contact_sheet` | 查询变化时间线、内存关键帧和带修订标记的单图历史拼图 |
+| `visual_map_save/load/list/get/delete` | 持久化或恢复 AI 标注地图；只保存文字、归一化几何和外观签名，不保存像素 |
 
 候选区域和手工 `A<n>` 区域都可以用 `visual_annotate(region_id=..., label=..., note=...)` 重标注。手工区域重标注保留原 ID 和创建历史，刷新当前像素签名并清除 stale；用于在 AI 已经接受区域外观变化后重新建立语义关联。
 
 视觉世界在后台低优先级运行，交互请求、动作和 watcher 活跃时让出资源；空闲时几何退避。条件匹配只说明测得事实成立，最终语义仍应结合快照判断。
+
+### Persistent Visual Maps
+
+`visual_map_save` 将当前所有带 AI 标注的区域导出为命名地图。锚点包含 label/note、annotation revision、归一化包围框和外观签名；不写截图或原始像素。`visual_map_load` 在新 visual world 中：先按归一化重叠与签名恢复为候选区域标注；无法安全匹配时按归一化框创建新的手工 `A<n>` 锚点，并在外观签名差异过大时直接标记 stale。地图定义持久化于 `runtime/visual_maps.json`，最多 32 张、每张最多 128 个锚点。
+
+### Temporal Memory and Active Focus
+
+- `visual_timeline` 从内存场景环中提取变化与稳定状态转换，返回 revision、时间、变化框、运动、稳定状态和标注摘要。
+- `visual_keyframe(rev=...)` 返回指定或最接近的内存低分辨率关键帧；历史淘汰时为 `baseline_expired:true`。
+- `visual_contact_sheet` 把最多 36 个变化关键帧拼成一张带序号、revision、变化数和 stable/moving 标签的图，方便一次观察视觉演化。
+- `visual_focus` 返回当前候选区域的优先队列及 `ai_annotation`、`recent_change`、`motion`、`edge_dense`、`stable` 等原因；分数只反映测量与 AI 自己的标注，不产生业务语义。
 
 ### Local Visual Skills
 
@@ -336,7 +350,8 @@ batch 最后步骤应有 `expect`。支持 `$eq/$ne/$exists/$in/$contains/$gt/$g
 | 输入 | `action,act,wait,batch` |
 | 草稿 | `configure_draft_monitor,draft_status,wait_draft,acknowledge_draft` |
 | Watcher | `watch_start,watch_reference,watch_verify,watch_status,watch_stop,wait_watch,events` |
-| 视觉 | `visual_start,visual_stop,visual_status,visual_brief,visual_inspect,visual_diff,visual_annotate,visual_unannotate,visual_watch_when,visual_watch_status,visual_watch_stop,visual_wait,visual_clear` |
+| 视觉 | `visual_start,visual_stop,visual_status,visual_brief,visual_inspect,visual_diff,visual_annotate,visual_unannotate,visual_watch_when,visual_watch_status,visual_watch_stop,visual_wait,visual_clear,visual_focus,visual_timeline,visual_keyframe,visual_contact_sheet` |
+| 视觉地图 | `visual_map_save,visual_map_load,visual_map_list,visual_map_get,visual_map_delete` |
 | 视觉技能 | `visual_skill_define,visual_skill_list,visual_skill_get,visual_skill_delete,visual_skill_run,visual_skill_status,visual_skill_stop,visual_skill_receipts` |
 | 视觉反射 | `visual_reflex_define,visual_reflex_list,visual_reflex_get,visual_reflex_delete,visual_reflex_enable,visual_reflex_disable,visual_reflex_status` |
 | 上下文 | `configure_context,get_context` |

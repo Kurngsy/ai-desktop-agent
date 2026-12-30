@@ -23,6 +23,7 @@ SKILL_NAME = "demo-verified-arm"
 NOTE_SKILL = "demo-reflex-note"
 REFLEX_NAME = "demo-after-confirmed"
 LABEL = "DEMO ARM BUTTON"
+MAP_NAME = "demo-confirmed-map"
 
 
 def rpc(method, params=None, timeout=35.0):
@@ -53,6 +54,7 @@ def optional_rpc(method, params=None):
 
 
 def cleanup(process, demo_hwnd=None):
+    optional_rpc("visual_map_delete", {"name": MAP_NAME})
     optional_rpc("visual_reflex_delete", {"name": REFLEX_NAME})
     optional_rpc("visual_skill_delete", {"name": SKILL_NAME})
     optional_rpc("visual_skill_delete", {"name": NOTE_SKILL})
@@ -100,6 +102,7 @@ def main():
         except Exception:
             previous_stage = None
         optional_rpc("visual_reflex_delete", {"name": REFLEX_NAME})
+        optional_rpc("visual_map_delete", {"name": MAP_NAME})
         optional_rpc("visual_skill_delete", {"name": SKILL_NAME})
         optional_rpc("visual_skill_delete", {"name": NOTE_SKILL})
 
@@ -305,6 +308,32 @@ def main():
         final_region = next(
             item for item in final_brief["regions"] if item["id"] == annotation_id
         )
+        focus = rpc("visual_focus", {"max_regions": 8})
+        timeline = rpc("visual_timeline", {"since_rev": 0, "limit": 100})
+        contact_sheet = rpc(
+            "visual_contact_sheet",
+            {
+                "since_rev": 0,
+                "max_frames": 8,
+                "columns": 4,
+                "cell_width": 180,
+                "quality": 55,
+            },
+        )
+        saved_map = rpc(
+            "visual_map_save",
+            {
+                "name": MAP_NAME,
+                "description": "Confirmed showcase state authored by the demo AI",
+            },
+        )["map"]
+        rpc("visual_unannotate", {"region_id": annotation_id})
+        map_load = rpc("visual_map_load", {"name": MAP_NAME})
+        restored_brief = rpc("visual_brief", {"max_regions": 48})
+        restored_anchor = next(
+            item for item in restored_brief["regions"]
+            if (item.get("annotation") or {}).get("label") == "VERIFIED ARM CONTROL"
+        )
         snapshot = rpc(
             "snapshot",
             {"window_hwnd": demo_hwnd, "max_width": 720, "quality": 45},
@@ -314,6 +343,10 @@ def main():
             screenshot_path = artifact_dir / "visual_skills_demo.jpg"
             encoded = snapshot["image"].split(",", 1)[1]
             screenshot_path.write_bytes(base64.b64decode(encoded))
+            timeline_path = artifact_dir / "visual_skills_timeline.jpg"
+            timeline_path.write_bytes(
+                base64.b64decode(contact_sheet["image"].split(",", 1)[1])
+            )
         report = {
             "ok": True,
             "version": report["version"],
@@ -350,11 +383,34 @@ def main():
                 "image_height": snapshot["image_height"],
                 "file_written_by_daemon": snapshot["file_written"],
             },
+            "visual_map": {
+                "name": saved_map["name"],
+                "revision": saved_map["revision"],
+                "anchor_count": saved_map["anchor_count"],
+                "contains_pixels": saved_map["contains_pixels"],
+                "load_restored": map_load["restored"],
+                "load_stale": map_load["stale"],
+                "restored_region_id": restored_anchor["id"],
+                "restored_label": restored_anchor["annotation"]["label"],
+                "restored_stale": restored_anchor["annotation"]["stale"],
+            },
+            "temporal_memory": {
+                "timeline_events": timeline["frame_count"],
+                "contact_sheet_frames": len(contact_sheet["frames"]),
+                "contact_sheet_columns": contact_sheet["columns"],
+                "contact_sheet_rows": contact_sheet["rows"],
+            },
+            "active_vision": {
+                "stable": focus["stable"],
+                "focus_count": len(focus["focus_regions"]),
+                "first_reasons": focus["focus_regions"][0]["reasons"] if focus["focus_regions"] else [],
+            },
         }
         if artifact_dir is not None:
             report["artifacts"] = {
                 "report": str(artifact_dir / "visual_skills_demo_report.json"),
                 "screenshot": str(artifact_dir / "visual_skills_demo.jpg"),
+                "timeline_sheet": str(artifact_dir / "visual_skills_timeline.jpg"),
             }
     finally:
         if process is not None:

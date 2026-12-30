@@ -10,7 +10,9 @@ then drives it entirely through the local visual tools:
 4. let a local reflex launch a second note-only skill after the confirmed state
    remains stable beyond the main skill lifetime;
 5. query both SHA-256 receipts and reannotate `A1` for the confirmed state;
-6. close the showcase and remove all demo definitions.
+6. save `A1` as a persistent visual map anchor, rank active focus regions, and
+   build a timeline summary plus single-image history contact sheet;
+7. close the showcase and remove all demo definitions.
 
 From `F:\cc\ai-desktop-agent`:
 
@@ -24,7 +26,9 @@ To keep the JSON report and final screenshot:
 F:\python38\python.exe -B demo\visual_skills_demo.py --artifact-dir F:\cc\ai-desktop-agent\demo-output
 ```
 
-The script restores the previous stage configuration and closes the temporary
-showcase even when a step fails. It does not write screenshots unless
-`--artifact-dir` is supplied; the daemon itself always keeps snapshots in
-memory only.
+The report includes receipt hashes, map metadata, temporal-memory counts and
+active-vision reasons. The optional artifact directory receives the final
+screenshot, report and `visual_skills_timeline.jpg`. The script restores the
+previous stage configuration and closes the temporary showcase even when a
+step fails. It does not write screenshots unless `--artifact-dir` is supplied;
+the daemon itself always keeps captured images in memory only.

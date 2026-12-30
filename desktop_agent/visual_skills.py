@@ -12,6 +12,7 @@ import json
 import math
 import os
 from pathlib import Path
+import secrets
 import threading
 import time
 
@@ -141,6 +142,7 @@ class VisualSkillManager:
         self.lock = threading.RLock()
         self.skills = collections.OrderedDict()
         self.next_run_id = 1
+        self.run_namespace = secrets.token_hex(4)
         self.active_run = None
         self.active_stop = None
         self.active_thread = None
@@ -374,7 +376,7 @@ class VisualSkillManager:
                 raise ValueError("visual skill not found: %s" % name)
             if self.active_run is not None and self.active_run.get("status") in ("running", "stopping"):
                 raise ValueError("another visual skill run is already active")
-            run_id = "vs-%d" % self.next_run_id
+            run_id = "vs-%s-%d" % (self.run_namespace, self.next_run_id)
             self.next_run_id += 1
             run = {
                 "run_id": run_id,

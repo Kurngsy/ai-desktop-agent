@@ -22,6 +22,16 @@
 - Added the one-command Tk showcase under `demo/` covering visual discovery,
   manual reannotation, confirmed input, delayed local reflex and evidence
   receipts, with optional JSON report and screenshot artifacts.
+- Added persistent AI visual maps (`visual_map_save/load/list/get/delete`).
+  Maps store text, normalized geometry and appearance signatures only—never
+  images—and re-anchor onto matching regions or restore stale manual anchors
+  when appearance differs.
+- Added temporal-memory queries (`visual_timeline`, `visual_keyframe`,
+  `visual_contact_sheet`) and neutral active-attention ranking
+  (`visual_focus`). Contact sheets label frame order, revision, change count and
+  stability in one memory-only image.
+- Skill run IDs now include a random per-process namespace so receipts from
+  previous daemon sessions cannot collide or be mistaken for new runs.
 
 ## 0.7.0 - 2026-12-30
 

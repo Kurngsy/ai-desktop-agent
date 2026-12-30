@@ -109,7 +109,7 @@ cd F:\cc\ai-desktop-agent
 F:\python38\python.exe -B demo\visual_skills_demo.py --artifact-dir F:\cc\ai-desktop-agent\demo-output
 ```
 
-演示会在自绘、无可用按钮语义的 Tk 窗口中完成视觉识别、手工区域重标注、带证据的技能点击、3 秒稳定后的本地反射、双 SHA-256 回执和最终状态重标注。脚本自动关闭窗口、撤销技能/反射和视觉线程并恢复 stage 配置。详见 [demo/README.md](demo/README.md)。
+演示会在自绘、无可用按钮语义的 Tk 窗口中完成视觉识别、手工区域重标注、带证据的技能点击、3 秒稳定后的本地反射、双 SHA-256 回执、最终状态重标注、持久化视觉地图、主动焦点排序、时间线摘要和历史 contact sheet。脚本自动关闭窗口、撤销技能/反射/地图和视觉线程并恢复 stage 配置。详见 [demo/README.md](demo/README.md)。
 
 这套视觉层不接管鼠标键盘，也不依赖 Prism 的 DOM。当前精简版 Prism 的顶部计时岛和底部用量胶囊会产生局部小变化，应按实际关注区域观察，不能把全窗口完全静止当成所有任务的前置条件。
 

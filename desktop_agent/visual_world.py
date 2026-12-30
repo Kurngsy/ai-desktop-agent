@@ -16,7 +16,7 @@ import threading
 import time
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 
 DEFAULT_ANALYSIS_WIDTH = 480
@@ -1297,6 +1297,214 @@ class VisualWorld:
                 result["memory_image_height"] = before["image_height"]
             return result
 
+    def timeline(self, since_rev=0, limit=100):
+        since_rev = int(since_rev)
+        limit = int(limit)
+        if since_rev < 0 or limit < 1 or limit > 2000:
+            raise ValueError("timeline requires since_rev >= 0 and limit 1..2000")
+        with self.lock:
+            if not self.scenes:
+                return {"since_rev": since_rev, "frames": [], "frame_count": 0, "truncated": False}
+            frames = []
+            previous_stable = None
+            for revision, entry in self.scenes.items():
+                scene = entry["scene"]
+                changes = copy.deepcopy(scene.get("changes") or [])
+                stable_changed = previous_stable is not None and bool(scene.get("stable")) != previous_stable
+                previous_stable = bool(scene.get("stable"))
+                if revision <= since_rev:
+                    continue
+                if not changes and not stable_changed:
+                    continue
+                frames.append({
+                    "rev": int(revision),
+                    "captured_ms": scene.get("captured_ms"),
+                    "stable": bool(scene.get("stable")),
+                    "stable_for_ms": scene.get("stable_for_ms", 0.0),
+                    "last_change_rev": scene.get("last_change_rev"),
+                    "motion": copy.deepcopy(scene.get("motion") or {}),
+                    "changes": changes,
+                    "change_count": len(changes),
+                    "region_count": len(scene.get("regions") or []),
+                    "annotations": copy.deepcopy(scene.get("annotations") or []),
+                })
+            truncated = len(frames) > limit
+            selected = frames[-limit:]
+            return {
+                "since_rev": since_rev,
+                "current_rev": self.current_scene["rev"] if self.current_scene else None,
+                "frames": selected,
+                "frame_count": len(selected),
+                "total_sampled_events": len(frames),
+                "truncated": truncated,
+                "memory_only": True,
+            }
+
+    def keyframe(self, rev=None, max_width=960, quality=65, image_format="JPEG"):
+        with self.lock:
+            revisions = sorted(self.scenes)
+            if not revisions:
+                raise ValueError("visual history is empty")
+            current = max(revisions)
+            requested = current if rev is None else int(rev)
+            if requested < 0 or requested > current:
+                raise ValueError("keyframe rev must be between 0 and current scene revision")
+            baseline_rev = min(revisions, key=lambda item: (abs(item - requested), item))
+            expired = requested < revisions[0]
+            entry = self.scenes[baseline_rev]
+            encoded = _encode_image(
+                entry["thumb"], max_width=max_width, quality=quality, image_format=image_format
+            )
+            return {
+                "requested_rev": requested,
+                "baseline_rev": baseline_rev,
+                "baseline_expired": bool(expired),
+                "captured_ms": entry["scene"].get("captured_ms"),
+                "stable": entry["scene"].get("stable"),
+                "changes": copy.deepcopy(entry["scene"].get("changes") or []),
+                "memory_resolution": True,
+                **encoded,
+            }
+
+    def contact_sheet(self, since_rev=0, max_frames=12, columns=4, cell_width=240, quality=65):
+        max_frames = int(max_frames)
+        columns = int(columns)
+        cell_width = int(cell_width)
+        if max_frames < 2 or max_frames > 36:
+            raise ValueError("contact_sheet max_frames must be between 2 and 36")
+        if columns < 1 or columns > 8:
+            raise ValueError("contact_sheet columns must be between 1 and 8")
+        if cell_width < 64 or cell_width > 800:
+            raise ValueError("contact_sheet cell_width must be between 64 and 800")
+        with self.lock:
+            revisions = [revision for revision in sorted(self.scenes) if revision > int(since_rev)]
+            if not revisions:
+                raise ValueError("no stored frames are available after since_rev")
+            changed = [
+                revision for revision in revisions
+                if self.scenes[revision]["scene"].get("changes")
+            ]
+            if changed:
+                all_ordered = sorted(self.scenes)
+                selected = set()
+                for revision in changed:
+                    index = all_ordered.index(revision)
+                    if index > 0 and all_ordered[index - 1] > int(since_rev):
+                        selected.add(all_ordered[index - 1])
+                    selected.add(revision)
+                candidates = sorted(selected)
+                if len(candidates) < 2:
+                    candidates = revisions
+            else:
+                candidates = revisions
+            if len(candidates) > max_frames:
+                last = len(candidates) - 1
+                indexes = sorted(set(
+                    int(round(index * last / float(max_frames - 1)))
+                    for index in range(max_frames)
+                ))
+                candidates = [candidates[index] for index in indexes]
+            thumbs = [self.scenes[revision]["thumb"] for revision in candidates]
+            height, width = thumbs[0].shape[:2]
+            render_width = cell_width
+            render_height = max(32, int(round(height * render_width / float(width))))
+            label_height = 22
+            gap = 6
+            rows = int(math.ceil(len(candidates) / float(columns)))
+            sheet_width = columns * render_width + (columns + 1) * gap
+            sheet_height = rows * (render_height + label_height) + (rows + 1) * gap
+            sheet = Image.new("RGB", (sheet_width, sheet_height), (28, 34, 44))
+            draw = ImageDraw.Draw(sheet)
+            metadata = []
+            for index, revision in enumerate(candidates):
+                row, column = divmod(index, columns)
+                x = gap + column * (render_width + gap)
+                y = gap + row * (render_height + label_height + gap)
+                thumb = Image.fromarray(thumbs[index], mode="RGB").resize(
+                    (render_width, render_height), Image.Resampling.BILINEAR
+                )
+                sheet.paste(thumb, (x, y + label_height))
+                scene = self.scenes[revision]["scene"]
+                label = "#%d  rev %d  ch %d  %s" % (
+                    index + 1,
+                    revision,
+                    len(scene.get("changes") or []),
+                    "stable" if scene.get("stable") else "moving",
+                )
+                draw.text((x + 3, y + 3), label, fill=(235, 241, 248))
+                metadata.append({
+                    "index": index + 1,
+                    "rev": revision,
+                    "captured_ms": scene.get("captured_ms"),
+                    "stable": scene.get("stable"),
+                    "change_count": len(scene.get("changes") or []),
+                    "changes": copy.deepcopy(scene.get("changes") or []),
+                })
+            encoded = _encode_image(
+                np.asarray(sheet, dtype=np.uint8),
+                max_width=sheet_width,
+                quality=quality,
+                image_format="JPEG",
+            )
+            return {
+                "since_rev": int(since_rev),
+                "current_rev": self.current_scene["rev"] if self.current_scene else None,
+                "frames": metadata,
+                "columns": columns,
+                "rows": rows,
+                "memory_resolution": True,
+                **encoded,
+            }
+
+    def focus(self, max_regions=8):
+        limit = max(1, min(48, int(max_regions)))
+        with self.lock:
+            if self.current_scene is None:
+                raise ValueError("visual world has not captured a scene yet")
+            scene = self.current_scene
+            last_change = int(scene.get("last_change_rev", 0) or 0)
+            ranked = []
+            for region in scene.get("regions") or []:
+                signals = region.get("signals") or {}
+                reasons = []
+                priority = float(region.get("score", 0.0) or 0.0)
+                annotation = region.get("annotation") or {}
+                if annotation and not annotation.get("stale"):
+                    priority += 10.0
+                    reasons.append("ai_annotation")
+                if int(region.get("last_changed_rev", 0) or 0) >= last_change and last_change > 0:
+                    priority += 5.0
+                    reasons.append("recent_change")
+                motion = float(signals.get("motion", 0.0) or 0.0)
+                if motion >= 0.003:
+                    priority += min(5.0, motion * 100.0)
+                    reasons.append("motion")
+                edge_density = float(signals.get("edge_density", 0.0) or 0.0)
+                if edge_density >= 0.08:
+                    priority += min(3.0, edge_density * 5.0)
+                    reasons.append("edge_dense")
+                if float(region.get("stable_for_ms", 0.0) or 0.0) >= float(self.config["stable_ms"]):
+                    reasons.append("stable")
+                ranked.append({
+                    "id": region.get("id"),
+                    "bbox": copy.deepcopy(region.get("bbox")),
+                    "bbox_norm": copy.deepcopy(region.get("bbox_norm")),
+                    "signals": copy.deepcopy(signals),
+                    "annotation": copy.deepcopy(annotation) if annotation else None,
+                    "stable_for_ms": region.get("stable_for_ms", 0.0),
+                    "reasons": reasons,
+                    "priority_score": round(priority, 4),
+                })
+            ranked.sort(key=lambda item: (-item["priority_score"], item["id"]))
+            return {
+                "scene_rev": scene["rev"],
+                "stable": scene.get("stable"),
+                "stable_for_ms": scene.get("stable_for_ms", 0.0),
+                "focus_regions": ranked[:limit],
+                "selection_basis": "neutral_measurements_and_ai_annotations_only",
+                "memory_only": True,
+            }
+
     def annotate(self, label, region_id=None, bbox=None, note=""):
         if not isinstance(label, str) or not label.strip() or len(label) > MAX_ANNOTATION_LABEL:
             raise ValueError("label must be a non-empty string of at most %d characters" % MAX_ANNOTATION_LABEL)
@@ -1390,6 +1598,153 @@ class VisualWorld:
                     if region.get("id") == region_id:
                         region.pop("annotation", None)
             return {"removed": removed is not None, "region_id": region_id}
+
+    def restore_map_anchors(self, anchors):
+        """Re-anchor persisted AI labels without storing or loading any image."""
+        if not isinstance(anchors, list):
+            raise ValueError("map anchors must be a list")
+        with self.lock:
+            if self.current_scene is None or self.current_frame is None:
+                raise ValueError("visual world has not captured a scene yet")
+            frame_height, frame_width = self.current_frame.shape[:2]
+            results = []
+            restored = 0
+            stale_count = 0
+            candidate_count = 0
+            manual_count = 0
+            internal = {item["id"]: item for item in self.tracker._previous_regions}
+            for anchor in anchors:
+                label = str(anchor.get("label") or "").strip()
+                if not label:
+                    continue
+                saved_signature = list(anchor.get("signature") or [])
+                bbox_norm = [float(value) for value in anchor.get("bbox_norm") or []]
+                if len(bbox_norm) != 4:
+                    continue
+                best = None
+                best_score = -1.0
+                for region in self.current_scene.get("regions") or []:
+                    if region.get("annotation") or region.get("id") in self.annotations:
+                        continue
+                    current_norm = region.get("bbox_norm") or []
+                    if len(current_norm) != 4:
+                        continue
+                    ax, ay, aw, ah = bbox_norm
+                    bx, by, bw, bh = [float(value) for value in current_norm]
+                    left, top = max(ax, bx), max(ay, by)
+                    right, bottom = min(ax + aw, bx + bw), min(ay + ah, by + bh)
+                    if right <= left or bottom <= top:
+                        continue
+                    intersection = (right - left) * (bottom - top)
+                    union = aw * ah + bw * bh - intersection
+                    iou = intersection / union if union > 0 else 0.0
+                    region_internal = internal.get(region.get("id")) or {}
+                    signature_distance = _signature_distance(
+                        saved_signature, region_internal.get("_signature")
+                    )
+                    if iou >= 0.45 and signature_distance <= 35.0:
+                        score = iou * 3.0 + max(0.0, 1.0 - signature_distance / 255.0)
+                        if score > best_score:
+                            best_score = score
+                            best = (region, signature_distance, iou)
+                now_rev = self.current_scene["rev"]
+                now_ms = self.current_scene["captured_ms"]
+                if best is not None:
+                    region, signature_distance, iou = best
+                    region_id = region["id"]
+                    current_signature = list(
+                        (internal.get(region_id) or {}).get("_signature") or saved_signature
+                    )
+                    annotation = {
+                        "region_id": region_id,
+                        "label": label,
+                        "note": str(anchor.get("note") or ""),
+                        "created_rev": now_rev,
+                        "created_ms": now_ms,
+                        "revision": int(anchor.get("annotation_revision", 1) or 1),
+                        "updated_rev": now_rev,
+                        "updated_ms": now_ms,
+                        "stale": False,
+                        "stale_reason": None,
+                        "stale_rev": None,
+                        "reference_signature": saved_signature,
+                        "last_signature": current_signature,
+                        "manual_bbox": None,
+                        "stable_since_ms": now_ms,
+                        "last_changed_rev": now_rev,
+                    }
+                    self.annotations[region_id] = annotation
+                    candidate_count += 1
+                    restored += 1
+                    results.append({
+                        "label": label,
+                        "region_id": region_id,
+                        "kind": "candidate",
+                        "stale": False,
+                        "iou": round(iou, 4),
+                        "signature_distance": round(signature_distance, 3),
+                    })
+                    continue
+                local_bbox = [
+                    int(round(bbox_norm[0] * frame_width)),
+                    int(round(bbox_norm[1] * frame_height)),
+                    max(1, int(round(bbox_norm[2] * frame_width))),
+                    max(1, int(round(bbox_norm[3] * frame_height))),
+                ]
+                measured = _measure_local_box(
+                    self.current_frame, local_bbox, self.previous_frame
+                )
+                signature_distance = _signature_distance(
+                    saved_signature, measured.get("signature")
+                )
+                is_stale = bool(anchor.get("stale")) or signature_distance > 30.0
+                region_id = "A%d" % self.next_annotation_id
+                self.next_annotation_id += 1
+                annotation = {
+                    "region_id": region_id,
+                    "label": label,
+                    "note": str(anchor.get("note") or ""),
+                    "created_rev": now_rev,
+                    "created_ms": now_ms,
+                    "revision": int(anchor.get("annotation_revision", 1) or 1),
+                    "updated_rev": now_rev,
+                    "updated_ms": now_ms,
+                    "stale": is_stale,
+                    "stale_reason": "appearance_changed_from_saved_map" if is_stale else None,
+                    "stale_rev": now_rev if is_stale else None,
+                    "reference_signature": saved_signature,
+                    "last_signature": measured.get("signature") or saved_signature,
+                    "manual_bbox": local_bbox,
+                    "stable_since_ms": now_ms,
+                    "last_changed_rev": now_rev,
+                }
+                self.annotations[region_id] = annotation
+                manual_count += 1
+                restored += 1
+                if is_stale:
+                    stale_count += 1
+                results.append({
+                    "label": label,
+                    "region_id": region_id,
+                    "kind": "manual",
+                    "stale": is_stale,
+                    "signature_distance": round(signature_distance, 3),
+                })
+            self._apply_annotations_locked(
+                self.current_scene, self.current_frame, self.previous_frame, self.monotonic()
+            )
+            self.current_scene["annotations"] = [
+                self._annotation_public(item) for item in self.annotations.values()
+            ]
+            return {
+                "scene_rev": self.current_scene["rev"],
+                "restored": restored,
+                "candidate_anchors": candidate_count,
+                "manual_anchors": manual_count,
+                "stale": stale_count,
+                "anchors": results,
+                "memory_only": True,
+            }
 
     def _watch_public(self, watch):
         return {key: copy.deepcopy(value) for key, value in watch.items()
