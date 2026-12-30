@@ -88,7 +88,13 @@ class VisualReflexManager:
             records = payload.get("reflexes") if isinstance(payload, dict) else None
             if not isinstance(records, list):
                 raise ValueError("visual reflexes file has no reflexes list")
-            skills = self.skill_manager_provider().defined
+            skill_manager = self.skill_manager_provider()
+            defined = getattr(skill_manager, "defined", None)
+            if defined is None:
+                # VisualSkillManager keeps definitions in its ordered mapping;
+                # older test doubles expose the same names through `.defined`.
+                defined = getattr(skill_manager, "skills", {})
+            skills = set(defined)
             for record in records[:MAX_REFLEXES]:
                 normalized = self._validate(record, require_skill=False)
                 if normalized["skill"] not in skills:
