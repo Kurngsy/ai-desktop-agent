@@ -149,6 +149,7 @@ class VisualSkillManager:
         self.finished_runs = collections.deque(maxlen=MAX_FINISHED_RUNS)
         self.receipts_store = collections.deque(maxlen=MAX_FINISHED_RUNS)
         self.restore_error = None
+        self.receipt_restore_error = None
         self._restore()
         self._restore_receipts()
 
@@ -181,12 +182,35 @@ class VisualSkillManager:
             payload = json.loads(self.receipt_path.read_text(encoding="utf-8"))
             items = payload.get("receipts") if isinstance(payload, dict) else None
             if not isinstance(items, list):
+                self.receipt_restore_error = "receipts file has no receipts list"
                 return
+            invalid = 0
             for item in items[-MAX_FINISHED_RUNS:]:
-                if isinstance(item, dict):
-                    self.receipts_store.append(copy.deepcopy(item))
-        except Exception:
-            pass
+                if not isinstance(item, dict):
+                    invalid += 1
+                    continue
+                stored = str(item.get("sha256") or "")
+                if item.get("algorithm") != "sha256" or len(stored) != 64:
+                    invalid += 1
+                    continue
+                body = {
+                    key: value for key, value in item.items()
+                    if key not in ("algorithm", "sha256")
+                }
+                canonical = json.dumps(
+                    body, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                ).encode("utf-8")
+                computed = hashlib.sha256(canonical).hexdigest()
+                if not secrets.compare_digest(stored, computed):
+                    invalid += 1
+                    continue
+                self.receipts_store.append(copy.deepcopy(item))
+            if invalid:
+                self.receipt_restore_error = (
+                    "rejected %d receipt(s) with invalid SHA-256 integrity" % invalid
+                )
+        except Exception as error:
+            self.receipt_restore_error = "%s: %s" % (type(error).__name__, error)
 
     def _persist(self):
         self.runtime_path.parent.mkdir(parents=True, exist_ok=True)
@@ -450,7 +474,7 @@ class VisualSkillManager:
         return nested.get("ok", True) is not False
 
     @staticmethod
-    def _verification_summary(state, evidence):
+    def _verification_summary(state, evidence, require_confirmation=True):
         inputs = evidence["inputs"]
         clean_inputs = sum(1 for item in inputs if item["clean"])
         postcondition = evidence.get("confirming_postcondition")
@@ -490,6 +514,34 @@ class VisualSkillManager:
         basis = ["clean_inputs_%d_of_%d" % (clean_inputs, len(inputs))]
         if clean_inputs != len(inputs):
             basis.append("input_telemetry_dirty")
+            if postcondition is not None:
+                basis.append("postcondition_observed_without_clean_inputs")
+            return {
+                "status": "unverified",
+                "level": 1,
+                "domain": "desktop_visual",
+                "inputs_executed": len(inputs),
+                "clean_inputs": clean_inputs,
+                "last_input_step": evidence.get("last_input_step"),
+                "postcondition": copy.deepcopy(postcondition),
+                "basis": basis,
+            }
+        if not require_confirmation:
+            basis.append("require_confirmation_false")
+            if postcondition is not None:
+                basis.append("visual_assert_recorded_but_not_confirming")
+            else:
+                basis.append("postcondition_missing_after_last_input")
+            return {
+                "status": "unverified",
+                "level": 2,
+                "domain": "desktop_visual",
+                "inputs_executed": len(inputs),
+                "clean_inputs": clean_inputs,
+                "last_input_step": evidence.get("last_input_step"),
+                "postcondition": copy.deepcopy(postcondition),
+                "basis": basis,
+            }
         if postcondition is not None:
             basis.append("visual_assert_after_last_input_%d" % postcondition["step_index"])
             return {
@@ -640,8 +692,11 @@ class VisualSkillManager:
                 elif error_payload is not None:
                     error_payload.setdefault("details", {})["stage_exit"] = exit_error["details"]["stage_exit"]
             finished_ms = self.now_ms()
-            verification = self._verification_summary(state, evidence)
-            verification["require_confirmation"] = bool(definition["require_confirmation"])
+            require_confirmation = bool(definition["require_confirmation"])
+            verification = self._verification_summary(
+                state, evidence, require_confirmation=require_confirmation
+            )
+            verification["require_confirmation"] = require_confirmation
             receipt = None
             with self.lock:
                 run["status"] = state
@@ -851,6 +906,7 @@ class VisualSkillManager:
             return {
                 "count": len(self.receipts_store),
                 "receipts": [copy.deepcopy(item) for item in self.receipts_store],
+                "restore_error": self.receipt_restore_error,
             }
 
     def status(self, run_id=None):
@@ -869,6 +925,7 @@ class VisualSkillManager:
                 "max_steps": MAX_STEPS,
                 "max_skills": MAX_SKILLS,
                 "restore_error": self.restore_error,
+                "receipt_restore_error": self.receipt_restore_error,
             }
 
     def stop(self, run_id=None, timeout=3.0):

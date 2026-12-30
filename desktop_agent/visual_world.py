@@ -1612,7 +1612,59 @@ class VisualWorld:
             stale_count = 0
             candidate_count = 0
             manual_count = 0
+            existing_count = 0
             internal = {item["id"]: item for item in self.tracker._previous_regions}
+
+            def norm_iou(first, second):
+                ax, ay, aw, ah = [float(value) for value in first]
+                bx, by, bw, bh = [float(value) for value in second]
+                left, top = max(ax, bx), max(ay, by)
+                right, bottom = min(ax + aw, bx + bw), min(ay + ah, by + bh)
+                if right <= left or bottom <= top:
+                    return 0.0
+                intersection = (right - left) * (bottom - top)
+                union = aw * ah + bw * bh - intersection
+                return intersection / union if union > 0 else 0.0
+
+            def existing_anchor_match(label, saved_norm):
+                for existing_id, existing in self.annotations.items():
+                    if str(existing.get("label") or "").strip() != label:
+                        continue
+                    manual = existing.get("manual_bbox")
+                    current_norm = None
+                    if isinstance(manual, list) and len(manual) == 4:
+                        mx, my, mw, mh = [float(value) for value in manual]
+                        current_norm = [
+                            mx / float(frame_width),
+                            my / float(frame_height),
+                            mw / float(frame_width),
+                            mh / float(frame_height),
+                        ]
+                    else:
+                        region = next(
+                            (
+                                item for item in self.current_scene.get("regions") or []
+                                if item.get("id") == existing_id
+                            ),
+                            None,
+                        )
+                        if region is not None and len(region.get("bbox_norm") or []) == 4:
+                            current_norm = region.get("bbox_norm")
+                        elif region is not None and len(region.get("bbox") or []) == 4:
+                            rx, ry, rw, rh = [float(value) for value in region["bbox"]]
+                            current_norm = [
+                                rx / float(frame_width),
+                                ry / float(frame_height),
+                                rw / float(frame_width),
+                                rh / float(frame_height),
+                            ]
+                    if current_norm is None:
+                        continue
+                    iou = norm_iou(saved_norm, current_norm)
+                    if iou >= 0.85:
+                        return existing_id, existing, iou
+                return None
+
             for anchor in anchors:
                 label = str(anchor.get("label") or "").strip()
                 if not label:
@@ -1620,6 +1672,18 @@ class VisualWorld:
                 saved_signature = list(anchor.get("signature") or [])
                 bbox_norm = [float(value) for value in anchor.get("bbox_norm") or []]
                 if len(bbox_norm) != 4:
+                    continue
+                existing_match = existing_anchor_match(label, bbox_norm)
+                if existing_match is not None:
+                    existing_id, existing, existing_iou = existing_match
+                    existing_count += 1
+                    results.append({
+                        "label": label,
+                        "region_id": existing_id,
+                        "kind": "existing",
+                        "stale": bool(existing.get("stale")),
+                        "iou": round(existing_iou, 4),
+                    })
                     continue
                 best = None
                 best_score = -1.0
@@ -1629,15 +1693,9 @@ class VisualWorld:
                     current_norm = region.get("bbox_norm") or []
                     if len(current_norm) != 4:
                         continue
-                    ax, ay, aw, ah = bbox_norm
-                    bx, by, bw, bh = [float(value) for value in current_norm]
-                    left, top = max(ax, bx), max(ay, by)
-                    right, bottom = min(ax + aw, bx + bw), min(ay + ah, by + bh)
-                    if right <= left or bottom <= top:
+                    iou = norm_iou(bbox_norm, current_norm)
+                    if iou <= 0.0:
                         continue
-                    intersection = (right - left) * (bottom - top)
-                    union = aw * ah + bw * bh - intersection
-                    iou = intersection / union if union > 0 else 0.0
                     region_internal = internal.get(region.get("id")) or {}
                     signature_distance = _signature_distance(
                         saved_signature, region_internal.get("_signature")
@@ -1741,6 +1799,7 @@ class VisualWorld:
                 "restored": restored,
                 "candidate_anchors": candidate_count,
                 "manual_anchors": manual_count,
+                "already_present": existing_count,
                 "stale": stale_count,
                 "anchors": results,
                 "memory_only": True,

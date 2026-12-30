@@ -229,7 +229,7 @@ batch 最后步骤应有 `expect`。支持 `$eq/$ne/$exists/$in/$contains/$gt/$g
 
 ### Persistent Visual Maps
 
-`visual_map_save` 将当前所有带 AI 标注的区域导出为命名地图。锚点包含 label/note、annotation revision、归一化包围框和外观签名；不写截图或原始像素。`visual_map_load` 在新 visual world 中：先按归一化重叠与签名恢复为候选区域标注；无法安全匹配时按归一化框创建新的手工 `A<n>` 锚点，并在外观签名差异过大时直接标记 stale。地图定义持久化于 `runtime/visual_maps.json`，最多 32 张、每张最多 128 个锚点。
+`visual_map_save` 将当前所有带 AI 标注的区域导出为命名地图。锚点包含 label/note、annotation revision、归一化包围框和外观签名；不写截图或原始像素。`visual_map_load` 在新 visual world 中：先按归一化重叠与签名恢复为候选区域标注；无法安全匹配时按归一化框创建新的手工 `A<n>` 锚点，并在外观签名差异过大时直接标记 stale。重复加载同一地图时，同标签、同几何的现有锚点返回 `kind:"existing"`，不会重复创建 `A<n>`。地图定义持久化于 `runtime/visual_maps.json`，最多 32 张、每张最多 128 个锚点。
 
 ### Temporal Memory and Active Focus
 
@@ -288,7 +288,7 @@ batch 最后步骤应有 `expect`。支持 `$eq/$ne/$exists/$in/$contains/$gt/$g
 
 `$last_input_rev` 在实际输入派发前读取当前场景修订，并在后续 `visual_wait/visual_assert` 中解析为该数值。它随输入证据和回执一起保存，使 `changed(since_rev="$last_input_rev")` 能直接证明变化发生在最后一次真实输入之后；在没有已执行输入时使用它会以 `missing_last_input_revision` 失败。
 
-每次运行生成 `receipt`：包含技能 revision、定义 SHA-256、验证摘要、输入 job 证据、全部 postcondition 和 stage 退出结果，并写入 `runtime/visual_skill_receipts.json`。`visual_skill_receipts` 可按 `run_id` 或最近记录查询；它是本机执行证据，不代表模型对业务语义的独立确认。
+每次运行生成 `receipt`：包含技能 revision、定义 SHA-256、验证摘要、输入 job 证据、全部 postcondition 和 stage 退出结果，并写入 `runtime/visual_skill_receipts.json`。重启恢复时会重新计算每条 receipt 的 canonical SHA-256；被修改、缺少算法或格式损坏的条目不会进入历史，并通过 `receipt_restore_error` 报告。`visual_skill_receipts` 可按 `run_id` 或最近记录查询；它是本机执行证据，不代表模型对业务语义的独立确认。
 
 管理接口：`visual_skill_list`、`visual_skill_get`、`visual_skill_delete`、`visual_skill_status`、`visual_skill_stop`、`visual_skill_receipts`。运行过程另以 `visual_skill_note` 和最终 `visual_skill_run` 事件发布；最终事件同时带 verification 与回执摘要。
 

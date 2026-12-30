@@ -32,6 +32,21 @@
   stability in one memory-only image.
 - Skill run IDs now include a random per-process namespace so receipts from
   previous daemon sessions cannot collide or be mistaken for new runs.
+- A successful `visual_assert` can no longer promote a run with dirty input
+  telemetry to `confirmed`; such runs remain `unverified` with the
+  postcondition retained as non-confirming evidence.
+- Explicit `require_confirmation:false` skills now remain `unverified` even
+  when they include a later `visual_assert`, matching the best-effort escape
+  hatch contract.
+- Receipt files are integrity-checked when restored: each canonical receipt is
+  hashed again and modified or malformed entries are rejected with
+  `receipt_restore_error` instead of being returned as history.
+- Visual-map loading is idempotent: anchors already present with the same
+  label and normalized geometry return as `kind:"existing"` instead of
+  creating duplicate manual annotations.
+- Visual reflex restoration now supports the real resident
+  `VisualSkillManager.skills` mapping instead of requiring a test-only
+  `.defined` attribute.
 
 ## 0.7.0 - 2026-12-30
 

@@ -1,4 +1,5 @@
 import copy
+import json
 import tempfile
 import threading
 import time
@@ -323,6 +324,66 @@ class VisualSkillManagerTests(unittest.TestCase):
         self.assertEqual(finished["verification"]["level"], 2)
         self.assertIn("postcondition_missing_after_last_input", finished["verification"]["basis"])
 
+    def test_dirty_input_cannot_be_confirmed_by_a_later_postcondition(self):
+        self.manager.define({
+            "name": "dirty-input-confirmation",
+            "steps": [
+                {"type": "action", "params": {"op": "key", "combo": "enter"}},
+                {
+                    "type": "visual_assert",
+                    "condition": {"stable": {"for_ms": 100}},
+                    "timeout_s": 1.0,
+                },
+            ],
+        })
+        self.job_results.append({
+            "ok": True,
+            "status": "done",
+            "result": {
+                "ok": True,
+                "motion_telemetry": {
+                    "external_pointer_interference": True,
+                    "pointer_on_target": True,
+                },
+            },
+        })
+        run = self.manager.run("dirty-input-confirmation")
+        self.assertTrue(self.wait_for(lambda: self.manager.status(run["run_id"])["status"] == "completed"))
+
+        finished = self.manager.status(run["run_id"])
+        verification = finished["verification"]
+        self.assertEqual(verification["status"], "unverified")
+        self.assertEqual(verification["level"], 1)
+        self.assertEqual(verification["clean_inputs"], 0)
+        self.assertIn("input_telemetry_dirty", verification["basis"])
+        self.assertIsNotNone(verification["postcondition"])
+
+    def test_best_effort_override_cannot_be_promoted_by_postcondition(self):
+        self.manager.define({
+            "name": "best-effort-with-assert",
+            "require_confirmation": False,
+            "steps": [
+                {"type": "action", "params": {"op": "key", "combo": "enter"}},
+                {
+                    "type": "visual_assert",
+                    "condition": {"stable": {"for_ms": 100}},
+                    "timeout_s": 1.0,
+                },
+            ],
+        })
+        run = self.manager.run("best-effort-with-assert")
+        self.assertTrue(self.wait_for(lambda: self.manager.status(run["run_id"])["status"] == "completed"))
+
+        finished = self.manager.status(run["run_id"])
+        verification = finished["verification"]
+        self.assertEqual(verification["status"], "unverified")
+        self.assertEqual(verification["level"], 2)
+        self.assertFalse(verification["require_confirmation"])
+        self.assertIn("require_confirmation_false", verification["basis"])
+        self.assertEqual(
+            finished["receipt"]["verification"]["status"], "unverified"
+        )
+
     def test_receipts_are_hashed_and_survive_manager_restart(self):
         self.manager.define(self.definition())
         run = self.manager.run("publish-form", bindings={"window_hwnd": 1234})
@@ -336,6 +397,31 @@ class VisualSkillManagerTests(unittest.TestCase):
         self.assertEqual(receipts["receipts"][0]["run_id"], run["run_id"])
         self.assertEqual(receipts["receipts"][0]["verification"]["status"], "confirmed")
         self.assertEqual(receipts["receipts"][0]["sha256"], finished["receipt"]["sha256"])
+
+    def test_tampered_receipt_is_rejected_during_restore(self):
+        self.manager.define({
+            "name": "local-note",
+            "steps": [{"type": "emit", "payload": {"ok": True}}],
+        })
+        run = self.manager.run("local-note")
+        self.assertTrue(self.wait_for(lambda: self.manager.status(run["run_id"])["status"] == "completed"))
+        self.manager.shutdown()
+
+        receipt_file = self.tempdir.name + "/visual_skill_receipts.json"
+        with open(receipt_file, encoding="utf-8") as handle:
+            payload = json.load(handle)
+        payload["receipts"][0]["verification"]["status"] = "failed"
+        with open(receipt_file, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+
+        self.manager = self.make_manager()
+        receipts = self.manager.receipts()
+        self.assertEqual(receipts["count"], 0)
+        self.assertIn("invalid SHA-256 integrity", receipts["restore_error"])
+        self.assertIn(
+            "invalid SHA-256 integrity",
+            self.manager.status()["receipt_restore_error"],
+        )
 
     def test_run_ids_do_not_collide_with_persisted_receipts_after_restart(self):
         self.manager.define({

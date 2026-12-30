@@ -65,6 +65,30 @@ class VisualMapStoreTests(unittest.TestCase):
         self.assertGreaterEqual(loaded["stale"], 1)
         self.assertTrue(loaded["anchors"][0]["stale"])
 
+    def test_loading_the_same_map_twice_does_not_duplicate_anchors(self):
+        frame = with_rectangle(solid(180, 120, (0, 0, 0)), 30, 30, 40, 30, (255, 0, 0))
+        world = self.make_world([frame])
+        scene = world.sample_once()
+        world.annotate(region_id=scene["regions"][0]["id"], label="persistent target")
+        self.store.save("stable-map", world)
+
+        restored_world = self.make_world([frame])
+        restored_world.sample_once()
+        first = self.store.load("stable-map", restored_world)
+        second = self.store.load("stable-map", restored_world)
+        annotations = [
+            region for region in restored_world.brief()["regions"]
+            if region.get("annotation")
+        ]
+
+        self.assertEqual(first["restored"], 1)
+        self.assertEqual(second["restored"], 0)
+        self.assertEqual(second["already_present"], 1)
+        self.assertEqual(second["manual_anchors"], 0)
+        self.assertEqual(second["candidate_anchors"], 0)
+        self.assertEqual(second["anchors"][0]["kind"], "existing")
+        self.assertEqual(len(annotations), 1)
+
     def test_map_store_list_get_delete_and_validation_are_bounded(self):
         frame = with_rectangle(solid(180, 120, (0, 0, 0)), 30, 30, 40, 30, (255, 0, 0))
         world = self.make_world([frame])
