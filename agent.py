@@ -22,7 +22,7 @@ PID_FILE = RUNTIME_DIR / "daemon.pid"
 PYTHON = Path(r"F:\python38\python.exe")
 PYTHONW = Path(r"F:\python38\pythonw.exe")
 DEFAULT_PORT = 17832
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 
 class ClientInputError(ValueError):

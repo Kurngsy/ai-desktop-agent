@@ -1,14 +1,14 @@
 # AI Desktop Agent
 
 供其他 AI 直接执行的完整操作规范、RPC 模板、干扰分类和最佳参数见 [AI_USAGE.md](AI_USAGE.md)。
-版本变化和 `0.3.0` 的运行时优化见 [CHANGELOG.md](CHANGELOG.md)。
+版本变化和 `0.4.0` 的视觉记忆能力见 [CHANGELOG.md](CHANGELOG.md)。
 
 一个面向 AI 调用、无人工界面的 Windows 桌面辅助应用。它把 DXGI 捕获、Win32 鼠标键盘、异步任务、区域指纹监视和验证集中在一个当前用户常驻进程中，AI 通过本地结构化 RPC 使用，不再管理多个 PTY、拼接 Base64 分块或猜测 `ok:true`。
 
 ## 启动与停止
 
 ```powershell
-cd F:\cc\ai-desktop-agent
+cd F:\cc\ai-desktop-agent-v2
 
 F:\python38\python.exe -B agent.py start
 F:\python38\python.exe -B agent.py status
@@ -75,6 +75,22 @@ $p | & F:\python38\python.exe -B agent.py snapshot --stdin
 - 可传 `"window_title_contains":"bilibili"` 自动使用该窗口当前矩形；更稳定的做法是先通过 `list_windows` 取得 `hwnd`，再传 `"window_hwnd":12345`。`window_hwnd` 优先于标题，因此窗口标题变化后仍能绑定同一窗口。若同时传 `region`，它会被解释为窗口内偏移 `[dx,dy,w,h]`。响应增加 `window_rect` 和 `target_window`。
 
 `region` 和 `format` 可省略。观察请求与后台 watcher 共享同一捕获相机锁，不竞争 DXGI 设备。`include_image:false` 时不返回 `snapshot.image`。
+
+## Visual Memory V2：纯测量、无 VLM 的常驻视觉层
+
+`visual_start` 可以把一个窗口或屏幕区域设为常驻视觉世界。后台线程保存低分辨率场景历史、持续帧差异、运动、稳定时长、边缘、亮度和颜色测量，并给可追踪区域分配临时的 `V<n>` 编号。它不会生成“登录成功”“下载完成”等业务结论，也不会调用 VLM、OCR、对象检测器或网络推理；这些含义由调用它的 AI 自己判断并可用 `visual_annotate` 写回。
+
+```powershell
+& F:\python38\python.exe -B agent.py visual_start '{"window_title_contains":"记事本","interval_s":0.2}'
+& F:\python38\python.exe -B agent.py visual_brief '{"max_regions":12}'
+& F:\python38\python.exe -B agent.py visual_inspect '{"region_id":"V3","max_width":720}'
+```
+
+`visual_brief` 返回紧凑文本事实；`visual_inspect` 仅在 AI 主动关注某个区域时返回内存中的裁剪图；`visual_diff` 可比较当前画面与之前的 `scene_rev`。`visual_annotate` 保存 AI 自己的区域解释，区域外观实质变化或消失时只发布一次 `visual_annotation_stale`，不会替 AI 重新解释。
+
+`visual_watch_when` 接受由 AI 编写的低级条件表达式，可以组合稳定时间、变化版本、运动、亮度、边缘密度、RGB 距离、区域存在性和标注状态。它立即返回并在 daemon 内异步求值；满足或超时时通过现有 `events` 发布 `visual_condition`。需要同步等待时可用 `visual_wait`。完整语法、阈值和示例见 [AI_USAGE.md](AI_USAGE.md) 的 Visual Memory V2 一节。
+
+这套视觉层不接管鼠标键盘，也不依赖 Prism 的 DOM。当前精简版 Prism 的顶部计时岛和底部用量胶囊会产生局部小变化，应按实际关注区域观察，不能把全窗口完全静止当成所有任务的前置条件。
 
 ### `action` / `wait`
 

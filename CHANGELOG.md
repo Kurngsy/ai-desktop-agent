@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.0 - 2026-12-30
+
+- Added a resident, memory-only `VisualWorld` that measures colours, brightness,
+  edges, motion, stability, changes and neutral region candidates using only
+  NumPy and Pillow. It invokes no VLM, OCR model, detector or network service.
+- Added versioned visual memory, on-demand crops, before/after diffs, stable
+  candidate IDs and AI-authored annotations. Annotations become stale on a
+  material appearance change or disappearance instead of being reinterpreted
+  by the agent.
+- Added a bounded declarative condition language and asynchronous visual
+  watchers. Conditions combine neutral facts such as stability, revision,
+  motion, brightness, edge density, RGB distance and annotation state; matches,
+  timeouts and stale annotations use the existing resident event bus.
+- Added daemon RPC methods `visual_start`, `visual_stop`, `visual_status`,
+  `visual_brief`, `visual_inspect`, `visual_diff`, `visual_annotate`,
+  `visual_unannotate`, `visual_watch_when`, `visual_watch_status`,
+  `visual_watch_stop`, `visual_wait` and `visual_clear`.
+- Visual worlds are opt-in and stop with daemon shutdown. Existing input,
+  window, UIA, draft, stage, watcher and screenshot behaviour remains intact.
+
 ## Unreleased
 
 - Added long-running daemon guardrails: adaptive draft-monitor cadence (`0.10s` while work or an unacknowledged draft is active, `1.0s` when idle), eviction of ordinary finished jobs beyond the latest 500, a 64-job pending action limit, and a hard cap of 8 active watchers with a default 300-second TTL. External-interference jobs retain their before/after context screenshots until daemon restart as requested.

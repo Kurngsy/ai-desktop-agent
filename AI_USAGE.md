@@ -7,7 +7,7 @@
 工作目录：
 
 ```powershell
-cd F:\cc\ai-desktop-agent
+cd F:\cc\ai-desktop-agent-v2
 ```
 
 应用通常已经在运行，先检查：
@@ -43,7 +43,7 @@ PowerShell 的原生**管道**会按代码页转码，双引号 JSON 作为原�
 安全示例：
 
 ```powershell
-& F:\python38\python.exe -B F:\cc\ai-desktop-agent\agent_safe.py action op=type window_hwnd=2689920 text=动物世界 use_clipboard=true
+& F:\python38\python.exe -B F:\cc\ai-desktop-agent-v2\agent_safe.py action op=type window_hwnd=2689920 text=动物世界 use_clipboard=true
 ```
 
 如果必须使用 `--stdin` 传含中文的 JSON，只能先写成 `\uXXXX`，确保实际管道字节纯 ASCII。`agent.py` 对不可信来源中连续出现的 `??` 会以 `possible_powershell_encoding_corruption` 拒绝。
@@ -681,3 +681,121 @@ Watcher 只证明像素变/没变，UIA 只证明当前暴露的结构；二者�
 - 推荐流会刷新/重排；从看到卡片到点击应尽量少做额外模型回合。
 - 中文输入使用 `use_clipboard:true`；会覆盖剪贴板内容。
 - AI 调用含非 ASCII 参数时使用 `--params-file`、`--params-base64` 或 `AGENT_PARAMS`；不要把 PowerShell 原生管道当作稳定的 Unicode 通道。
+
+## 17. Visual Memory V2：无 VLM 的常驻视觉感官
+
+这一层把工具定位为视觉感官、工作记忆和本地反射，不允许它替 AI 解释业务含义。它只计算颜色、亮度、边缘、运动、稳定时间、变化框、几何位置和区域身份，返回“哪里变了、持续多久、测量值是多少”。是否代表登录成功、加载完成、错误提示或正确按钮，始终由调用工具的文字 AI 判断。没有 VLM、OCR 模型、对象检测器或网络推理。
+
+### 启动与关闭
+
+窗口绑定会先解析出稳定 `hwnd`，之后窗口标题改变仍跟随同一窗口；显式 `region` 使用屏幕绝对坐标。视觉世界默认不启动，使用结束后或新任务开始时可停止。
+
+```json
+{"method":"visual_start","params":{"window_hwnd":2689920,"interval_s":0.2,"analysis_width":480,"history":240}}
+{"method":"visual_status","params":{}}
+{"method":"visual_stop","params":{}}
+```
+
+也可绑定固定区域：
+
+```json
+{"method":"visual_start","params":{"region":[1280,0,1280,1380],"interval_s":0.2}}
+```
+
+每个采样递增 `scene_rev`。场景记录稳定状态、稳定时长、全局运动、亮度、边缘密度、平均颜色、变化区域、候选区域和前景信息。后台采样默认 0.20 秒，允许 0.05–5.0 秒；分析缩略图默认宽 480。
+
+### 观察接口
+
+`visual_brief` 是最便宜的常规入口，不返回图片：
+
+```json
+{"method":"visual_brief","params":{"max_regions":12,"max_changes":8}}
+```
+
+它返回 `scene_rev/captured_ms/stable/stable_for_ms/motion/metrics/changes/regions`。候选区域只有 `V<n>` 临时编号、屏幕坐标和原始测量，没有“按钮”“错误框”等标签。小计时器、闪烁光标或局部 HUD 更新可能增加运动量或局部修订，但不会仅因像素绝对不变才允许稳定。
+
+需要注视局部时调用 `visual_inspect`。它从当前原生分辨率帧在内存中裁剪，不写文件：
+
+```json
+{"method":"visual_inspect","params":{"region_id":"V17","max_width":720,"quality":72}}
+{"method":"visual_inspect","params":{"bbox":[300,180,420,160],"max_width":840}}
+```
+
+显式 `bbox` 是捕获区域内的局部像素 `[x,y,w,h]`；响应同时给出物理屏幕坐标 `bbox`、局部坐标 `bbox_local`、归一化坐标和原始测量。
+
+`visual_diff` 把当前场景与已保存的 `scene_rev` 比较：
+
+```json
+{"method":"visual_diff","params":{"since_rev":42,"include_images":false,"max_changes":12}}
+```
+
+返回实际使用的 `baseline_rev`。历史不足时设置 `baseline_expired:true`，不会假装拥有已经淘汰的基线。`include_images:true` 时返回两张低分辨率内存图，仍不写磁盘。
+
+### AI 自己的标注
+
+AI 可以把已经作出的语义判断写回临时视觉世界。工具只保存文字，不验证或扩展其含义：
+
+```json
+{"method":"visual_annotate","params":{"region_id":"V17","label":"登录失败提示","note":"AI 的判断"}}
+{"method":"visual_annotate","params":{"bbox":[300,180,420,160],"label":"浏览按钮"}}
+{"method":"visual_unannotate","params":{"region_id":"V17"}}
+```
+
+候选区域标注随同一视觉身份移动；显式框标注获得 `A<n>` 编号。被标注像素发生实质变化、候选消失或新布局把不同外观放进原位置时，标注标记为 `stale` 并发布一次 `visual_annotation_stale`。工具不会把“登录失败”自动改写成“网络错误”，也不会把旧标注转移给外观不同的新区域。
+
+### AI 定义的低级条件与异步事件
+
+`visual_watch_when` 接受声明式 JSON，条件由 AI 自己编写。布尔节点只有 `all/any/not`；原始条件如下：
+
+| 条件 | 参数 | 含义 |
+|---|---|---|
+| `stable` | `for_ms`，可选 `region_id` | 场景或区域至少稳定指定毫秒 |
+| `changed` | `since_rev`，可选 `region_id` | 指定版本之后发生显著变化 |
+| `motion` | `gt/gte/lt/lte/min/max`，可选 `region_id` | 运动测量阈值 |
+| `brightness` | 数值边界，可选 `region_id` | 亮度测量阈值 |
+| `edge_density` | 数值边界，可选 `region_id` | 边缘密度阈值 |
+| `color` | `rgb`、`max_distance`、可选 `region_id` | 平均 RGB 距离阈值 |
+| `region_exists` | `region_id`、可选 `annotated` | 区域是否存在/已标注 |
+| `annotation` | `region_id`、可选 `label_contains/stale` | AI 自己写入的标注状态 |
+| `scene_rev` | `gte/gt/eq` | 场景修订阈值 |
+
+示例：等安装窗口稳定 800ms 后仍出现由 AI 自己标记为“完成页”的区域，或者进度区域在版本 120 后出现较大变化：
+
+```json
+{
+  "all": [
+    {"stable": {"for_ms": 800}},
+    {"changed": {"since_rev": 120}},
+    {"any": [
+      {"annotation": {"region_id": "V21", "label_contains": "完成页", "stale": false}},
+      {"edge_density": {"gt": 0.12, "region_id": "V21"}}
+    ]}
+  ]
+}
+```
+
+注册后 RPC 立即返回，daemon 在每个新场景上求值：
+
+```json
+{"method":"visual_watch_when","params":{"name":"安装页变化","expr":{"all":[{"stable":{"for_ms":800}},{"changed":{"since_rev":120}}]},"once":true,"timeout_s":120}}
+```
+
+条件由 false 变成 true 时，现有 `events` 收到 `type:"visual_condition"`、`state:"satisfied"`、`scene_rev` 和触发该结果的 `evidence`。超时收到 `state:"timeout"`。`once:false` 每次重新从 false 变为 true 都发布；`fire_if_satisfied:false` 可避免注册时当前已经满足而立即触发。`visual_watch_status/watch_stop` 管理 watcher。需要放在 batch 内同步等待时可使用 `visual_wait`，但常规异步流程应注册后结束本轮，再用 `events` 接收通知。
+
+条件文档最长 8192 字符、深度最多 8、节点最多 64；每个视觉世界最多 32 个活跃视觉 watcher。非法表达式在存储前被拒绝。
+
+### 动作前后观察
+
+文字 AI 可在动作前保存 `scene_rev`，动作后比较变化：
+
+```text
+visual_brief -> 保存 scene_rev
+action/batch -> 等待任务完成
+visual_diff(since_rev=保存值) -> AI 自己解释变化区域
+```
+
+也可以先注册一个由 AI 定义的视觉条件，再派发动作并结束本轮；只有条件满足、超时或标注失效时 daemon 才通过事件唤醒下一轮。`ok:true` 仍只代表 RPC 或动作派发成功，变化框只证明像素发生了显著变化，业务语义仍由 AI 结合裁剪图、OCR/UIA/文件等独立证据判断。
+
+### 与 Prism 等界面注入工具共存
+
+视觉世界直接测量物理屏幕区域，不依赖 DOM、CSS 或注入节点。Codex Prism 精简版的顶部任务计时岛、底部缓存/TPS/上下文胶囊和热力图按钮会增加局部变化；应关注实际任务区域，并允许小范围变化不中断全场景稳定。不要用整窗绝对零变化作为业务完成条件。
