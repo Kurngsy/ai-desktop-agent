@@ -819,13 +819,15 @@ def describe_window(hwnd):
     return info
 
 
-def visible_top_windows():
+def visible_top_windows(include_minimized=False):
     handles = []
 
     @ENUMWINDOWSPROC
     def callback(hwnd, _lparam):
         try:
-            if user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd):
+            if user32.IsWindowVisible(hwnd) and (
+                bool(include_minimized) or not user32.IsIconic(hwnd)
+            ):
                 rect = window_rect(hwnd)
                 if rect and rect[2] > rect[0] and rect[3] > rect[1]:
                     handles.append(int(hwnd))

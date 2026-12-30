@@ -35,6 +35,47 @@ try:
 except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
     from visual_world import VisualWorld
 
+try:
+    from desktop_agent.clipboard_safety import (
+        ClipboardSafetyError,
+        finish_clipboard_text,
+        replace_clipboard_text,
+    )
+except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
+    from clipboard_safety import (
+        ClipboardSafetyError,
+        finish_clipboard_text,
+        replace_clipboard_text,
+    )
+
+try:
+    from desktop_agent.window_policy import (
+        choose_unoccupied_layout,
+        foreground_occupancy,
+        layout_rect,
+        rect_is_fullscreen as policy_rect_is_fullscreen,
+        safe_caption_focus_points,
+        select_follow_workspace_mode,
+        two_window_partition_metrics,
+        window_layout_state,
+    )
+except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
+    from window_policy import (
+        choose_unoccupied_layout,
+        foreground_occupancy,
+        layout_rect,
+        rect_is_fullscreen as policy_rect_is_fullscreen,
+        safe_caption_focus_points,
+        select_follow_workspace_mode,
+        two_window_partition_metrics,
+        window_layout_state,
+    )
+
+try:
+    from desktop_agent.workspace_follower import WorkspaceFollower
+except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
+    from workspace_follower import WorkspaceFollower
+
 # Explicit prototypes are required on 64-bit Python for pseudo-handles such as
 # HWND_TOPMOST (-1) and HWND_NOTOPMOST (-2). Without argtypes ctypes truncates
 # them and SetWindowPos fails with ERROR_INVALID_WINDOW_HANDLE.
@@ -72,12 +113,13 @@ BASE.user32.SetWindowPlacement.restype = wintypes.BOOL
 
 DEFAULT_PORT = 17832
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 WINDOW_HINT_LIMIT = 20
 MAX_FINGERPRINT_CELLS = 4096
 MAX_RETAINED_FINISHED_JOBS = 500
 MAX_PENDING_JOBS = 64
 MAX_ACTIVE_WATCHERS = 8
+MAX_OBSERVATION_BASELINES = 32
 DEFAULT_WATCHER_TTL_S = 300.0
 MIN_WATCHER_TTL_S = 0.05
 MAX_WATCHER_TTL_S = 86400.0
@@ -103,6 +145,11 @@ DRAFT_ACTIVITY_EXEMPT_METHODS = frozenset((
     "visual_clear",
     "configure_context",
     "configure_draft_monitor",
+    "acknowledge_draft",
+    "policy_status",
+    "window_status",
+    "configure_workspace_follower",
+    "workspace_follower_status",
     "configure_stage",
     "shutdown",
 ))
@@ -170,7 +217,10 @@ class DraftInterventionError(AgentRequestError):
             "latest unsent draft changed during %s; execution paused" % checkpoint,
             kind="draft_intervention",
             details=details,
-            hint="Read draft_status, follow the latest unsent draft, then resume only if it still permits the task.",
+            hint=(
+                "Read draft_status, follow the latest unsent draft, then call "
+                "acknowledge_draft with that exact revision only if the revised task permits resuming."
+            ),
             retryable=False,
         )
 
@@ -188,6 +238,14 @@ def serialize_error(error):
     elif isinstance(error, ExternalInterferenceError):
         payload["telemetry"] = error.telemetry
         payload["kind"] = error.telemetry.get("kind", "external_interference")
+    elif isinstance(error, ClipboardSafetyError):
+        payload.update({
+            "kind": error.kind,
+            "retryable": error.retryable,
+            "details": error.details,
+        })
+        if error.hint:
+            payload["hint"] = error.hint
     elif isinstance(error, KeyError):
         parameter = error.args[0] if error.args else None
         payload["kind"] = "missing_parameter"
@@ -251,6 +309,19 @@ def restore_maximized_without_activation(user32, hwnd):
     return {"restored": True, "reason": None, "previous_show_cmd": previous_show_cmd}
 
 
+def restore_minimized_without_activation(user32, hwnd):
+    """Restore a minimized window with SW_SHOWNOACTIVATE."""
+    handle = wintypes.HWND(int(hwnd))
+    if not user32.IsIconic(handle):
+        return {"restored": False, "reason": None}
+    shown = bool(user32.ShowWindow(int(hwnd), 4))  # SW_SHOWNOACTIVATE
+    time.sleep(0.05)
+    return {
+        "restored": bool(shown and not user32.IsIconic(handle)),
+        "reason": None if shown else "show_window_noactivate_failed",
+    }
+
+
 def rect_fits_arrangement(rect, work_area, layout, tolerance=3):
     """Return whether the observed outer window rectangle satisfies a layout."""
     if not rect or len(rect) != 4 or not work_area or len(work_area) != 4:
@@ -281,15 +352,18 @@ def rect_fits_arrangement(rect, work_area, layout, tolerance=3):
 
 
 def compute_split_agent_rect(work_area, target_rect, minimum_width=200):
-    """Fit the agent into the free area left of a right-anchored target."""
+    """Fit the agent into the full complement of a left/right anchored target."""
     wa_left, wa_top, wa_right, wa_bottom = [int(v) for v in work_area]
     work_width = max(1, wa_right - wa_left)
     default_rect = [wa_left, wa_top, wa_left + work_width // 2, wa_bottom]
     details = {
         "strategy": "default_half",
         "adaptive": False,
+        "target_side": None,
         "target_right_anchored": False,
+        "target_left_anchored": False,
         "available_left_px": None,
+        "available_right_px": None,
         "target_rect": list(target_rect) if target_rect and len(target_rect) == 4 else None,
         "reason": "target_rect_unavailable",
     }
@@ -300,22 +374,42 @@ def compute_split_agent_rect(work_area, target_rect, minimum_width=200):
         return default_rect, details
     tolerance = max(8, min(40, int(round(work_width * 0.015))))
     right_anchored = abs(target_right - wa_right) <= tolerance
-    available_width = max(0, min(work_width, target_left - wa_left))
+    left_anchored = abs(target_left - wa_left) <= tolerance
+    available_left = max(0, min(work_width, target_left - wa_left))
+    available_right = max(0, min(work_width, wa_right - target_right))
     details["target_right_anchored"] = bool(right_anchored)
-    details["available_left_px"] = int(available_width)
-    if not right_anchored:
-        details["reason"] = "target_not_right_anchored"
+    details["target_left_anchored"] = bool(left_anchored)
+    details["available_left_px"] = int(available_left)
+    details["available_right_px"] = int(available_right)
+    if right_anchored and not left_anchored:
+        if available_left < int(minimum_width):
+            details["reason"] = "available_left_too_small"
+            return default_rect, details
+        fitted = [wa_left, wa_top, target_left, wa_bottom]
+        details.update({
+            "strategy": "right_target_left_complement",
+            "adaptive": True,
+            "target_side": "right",
+            "reason": "full_right_target_complement",
+        })
+        return fitted, details
+    if left_anchored and not right_anchored:
+        if available_right < int(minimum_width):
+            details["reason"] = "available_right_too_small"
+            return default_rect, details
+        fitted = [target_right, wa_top, wa_right, wa_bottom]
+        details.update({
+            "strategy": "left_target_right_complement",
+            "adaptive": True,
+            "target_side": "left",
+            "reason": "full_left_target_complement",
+        })
+        return fitted, details
+    if right_anchored and left_anchored:
+        details["reason"] = "target_spans_work_width"
         return default_rect, details
-    if available_width < int(minimum_width):
-        details["reason"] = "available_left_too_small"
-        return default_rect, details
-    fitted = [wa_left, wa_top, wa_left + int(available_width), wa_bottom]
-    details.update({
-        "strategy": "available_left",
-        "adaptive": True,
-        "reason": "adaptive_left_fit",
-    })
-    return fitted, details
+    details["reason"] = "target_not_edge_anchored"
+    return default_rect, details
 
 
 def rect_horizontal_overlap_px(first, second):
@@ -370,50 +464,6 @@ def force_foreground(hwnd):
                 user32.AttachThreadInput(current_thread, thread_id, False)
             except Exception:
                 pass
-
-
-def set_clipboard_text(text):
-    """Set CF_UNICODETEXT for reliable CJK input in Chromium/Electron controls."""
-    user32 = ctypes.windll.user32
-    kernel32 = ctypes.windll.kernel32
-    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
-    kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
-    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
-    kernel32.GlobalLock.restype = wintypes.LPVOID
-    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
-    kernel32.GlobalUnlock.restype = wintypes.BOOL
-    kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
-    kernel32.GlobalFree.restype = wintypes.HGLOBAL
-    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
-    user32.SetClipboardData.restype = wintypes.HANDLE
-    data = (str(text) + "\0").encode("utf-16-le")
-    handle = kernel32.GlobalAlloc(0x0002, len(data))  # GMEM_MOVEABLE
-    if not handle:
-        raise OSError("GlobalAlloc failed")
-    pointer = kernel32.GlobalLock(handle)
-    if not pointer:
-        raise OSError("GlobalLock failed")
-    try:
-        ctypes.memmove(pointer, data, len(data))
-    finally:
-        kernel32.GlobalUnlock(handle)
-    opened = False
-    for _ in range(20):
-        if user32.OpenClipboard(None):
-            opened = True
-            break
-        time.sleep(0.02)
-    if not opened:
-        raise OSError("OpenClipboard failed")
-    try:
-        user32.EmptyClipboard()
-        if not user32.SetClipboardData(13, handle):  # CF_UNICODETEXT
-            raise OSError("SetClipboardData failed")
-        handle = None
-    finally:
-        user32.CloseClipboard()
-        if handle:
-            kernel32.GlobalFree(handle)
 
 
 def interruptible_sleep(seconds, interrupt_check=None, quantum=0.02):
@@ -701,6 +751,28 @@ def _readiness_sample(frame):
         image.resize((sample_width, sample_height), Image.Resampling.BILINEAR),
         dtype=np.float32,
     )
+
+
+def _readiness_transition_delta(reference, current):
+    """Measure material frame change against the previous observation."""
+    first = np.asarray(reference, dtype=np.float32)
+    second = np.asarray(current, dtype=np.float32)
+    if first.shape != second.shape:
+        return {
+            "mae": None,
+            "changed_ratio": 1.0,
+            "material": True,
+            "reason": "shape_changed",
+        }
+    delta = np.abs(first - second)
+    mae = float(delta.mean())
+    changed_ratio = float((delta.mean(axis=2) >= 12.0).mean())
+    return {
+        "mae": round(mae, 4),
+        "changed_ratio": round(changed_ratio, 6),
+        "material": bool(changed_ratio >= 0.004 or mae >= 2.0),
+        "reason": "pixel_difference",
+    }
 
 
 def _largest_flat_component_ratio(mask):
@@ -1894,6 +1966,7 @@ class AgentDaemon:
         self.next_job_id = 1
         self.jobs_evicted = 0
         self.action_lock = threading.Lock()
+        self._execution_context = threading.local()
         self.watchers_lock = threading.RLock()
         self.watchers = {}
         self.next_watch_id = 1
@@ -1904,6 +1977,8 @@ class AgentDaemon:
         self.request_active_count = 0
         self.visual_background_keepalive_count = 0
         self.last_agent_input_end = 0.0
+        self.window_policy_lock = threading.RLock()
+        self.bound_window = None
         self.stage_lock = threading.RLock()
         self.stage_config = {
             "agent_size": [610, 750],
@@ -1928,6 +2003,8 @@ class AgentDaemon:
         self.context_records = collections.OrderedDict()
         self.last_action_context = None
         self.last_idle_context_monotonic = 0.0
+        self.observation_lock = threading.RLock()
+        self.observation_baselines = collections.OrderedDict()
         self.draft_monitor_lock = threading.RLock()
         self.draft_monitor = None
         self.draft_monitor_config = {}
@@ -1936,7 +2013,15 @@ class AgentDaemon:
         self.visual_lock = threading.RLock()
         self.visual_world = None
         self.visual_config = {}
+        self.workspace_follower_lock = threading.RLock()
+        self.workspace_follower = None
+        self.workspace_follower_config = {}
+        self.workspace_follower_path = (
+            self.runtime_dir / "workspace_follower.json"
+        )
+        self.workspace_follower_restore_error = None
         self._restore_draft_monitor()
+        self._restore_workspace_follower()
 
     def _persist_draft_monitor_config(self):
         with self.draft_monitor_lock:
@@ -1964,6 +2049,157 @@ class AgentDaemon:
         self.draft_monitor = None
         if monitor is not None:
             monitor.stop()
+
+    @staticmethod
+    def _normalize_workspace_follower_config(config):
+        normalized = dict(config)
+        normalized["enabled"] = bool(normalized.get("enabled", True))
+        if normalized.get("agent_hwnd") is not None:
+            normalized["agent_hwnd"] = int(normalized["agent_hwnd"])
+            if normalized["agent_hwnd"] <= 0:
+                raise ValueError("agent_hwnd must be a positive window handle")
+        title = str(normalized.get("agent_title_contains") or "").strip()
+        normalized["agent_title_contains"] = title or None
+        normalized["interval"] = float(normalized.get("interval", 0.25))
+        if (
+            not math.isfinite(normalized["interval"])
+            or normalized["interval"] < 0.10
+            or normalized["interval"] > 5.0
+        ):
+            raise ValueError("workspace follower interval must be 0.10..5.0 seconds")
+        normalized["stable_polls"] = int(normalized.get("stable_polls", 2))
+        if normalized["stable_polls"] < 1 or normalized["stable_polls"] > 10:
+            raise ValueError("workspace follower stable_polls must be 1..10")
+        normalized["right_edge_tolerance"] = int(
+            normalized.get("right_edge_tolerance", 40)
+        )
+        if (
+            normalized["right_edge_tolerance"] < 4
+            or normalized["right_edge_tolerance"] > 80
+        ):
+            raise ValueError(
+                "workspace follower right_edge_tolerance must be 4..80"
+            )
+        return normalized
+
+    def _persist_workspace_follower_config(self):
+        with self.workspace_follower_lock:
+            config = dict(self.workspace_follower_config)
+        temporary = self.workspace_follower_path.with_suffix(".tmp")
+        temporary.write_text(
+            json.dumps(config, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        os.replace(str(temporary), str(self.workspace_follower_path))
+
+    def _stop_workspace_follower_locked(self):
+        follower = self.workspace_follower
+        self.workspace_follower = None
+        if follower is not None:
+            follower.stop()
+
+    def _restore_workspace_follower(self):
+        if not self.workspace_follower_path.exists():
+            return
+        try:
+            config = json.loads(
+                self.workspace_follower_path.read_text(encoding="utf-8")
+            )
+            config = self._normalize_workspace_follower_config(config)
+            self.workspace_follower_config = dict(config)
+            if config.get("enabled"):
+                if (
+                    config.get("agent_hwnd") is None
+                    and not config.get("agent_title_contains")
+                ):
+                    raise ValueError(
+                        "workspace follower requires agent_hwnd or agent_title_contains"
+                    )
+                follower = WorkspaceFollower(self, config)
+                self.workspace_follower = follower
+                follower.start()
+        except Exception as error:
+            self.workspace_follower_restore_error = "%s: %s" % (
+                type(error).__name__, error
+            )
+
+    def configure_workspace_follower(self, params):
+        params = params or {}
+        with self.workspace_follower_lock:
+            existing = dict(self.workspace_follower_config)
+            enabled = bool(params.get("enabled", True))
+            if not enabled:
+                self._stop_workspace_follower_locked()
+                existing["enabled"] = False
+                self.workspace_follower_config = existing
+                self._persist_workspace_follower_config()
+                with self.stage_lock:
+                    self.stage_config["follow_right_half"] = False
+                return {
+                    "ok": True,
+                    "workspace_follower": self.workspace_follower_status(),
+                }
+            config = {
+                "enabled": True,
+                "agent_hwnd": existing.get("agent_hwnd"),
+                "agent_title_contains": existing.get("agent_title_contains"),
+                "interval": existing.get("interval", 0.25),
+                "stable_polls": existing.get("stable_polls", 2),
+                "right_edge_tolerance": existing.get("right_edge_tolerance", 40),
+            }
+            for key in (
+                "agent_hwnd",
+                "agent_title_contains",
+                "interval",
+                "stable_polls",
+                "right_edge_tolerance",
+            ):
+                if key in params:
+                    config[key] = params[key]
+            config = self._normalize_workspace_follower_config(config)
+            if (
+                config.get("agent_hwnd") is None
+                and not config.get("agent_title_contains")
+            ):
+                raise AgentRequestError(
+                    "workspace follower requires agent_hwnd or agent_title_contains",
+                    kind="window_matcher_required",
+                    hint="Pass agent_hwnd (preferred) or a unique agent_title_contains.",
+                )
+            self._stop_workspace_follower_locked()
+            follower = WorkspaceFollower(self, config)
+            self.workspace_follower_config = config
+            self.workspace_follower = follower
+            self.workspace_follower_restore_error = None
+            with self.stage_lock:
+                if config.get("agent_hwnd") is not None:
+                    self.stage_config["agent_hwnd"] = int(config["agent_hwnd"])
+                if config.get("agent_title_contains"):
+                    self.stage_config["agent_title_contains"] = config[
+                        "agent_title_contains"
+                    ]
+                self.stage_config["follow_right_half"] = True
+            follower.start()
+            self._persist_workspace_follower_config()
+            return {
+                "ok": True,
+                "workspace_follower": self.workspace_follower_status(),
+            }
+
+    def workspace_follower_status(self):
+        with self.workspace_follower_lock:
+            follower = self.workspace_follower
+            config = dict(self.workspace_follower_config)
+        if follower is None:
+            return {
+                "enabled": bool(config.get("enabled", False)),
+                "running": False,
+                "config": config,
+                "restore_error": self.workspace_follower_restore_error,
+            }
+        status = follower.status()
+        status["restore_error"] = self.workspace_follower_restore_error
+        return status
 
     def _restore_draft_monitor(self):
         if not self.draft_monitor_path.exists():
@@ -2032,7 +2268,7 @@ class AgentDaemon:
             self._persist_draft_monitor_config()
             return {"ok": True, "draft_monitor": self._draft_monitor_status()}
 
-    def _draft_monitor_status(self, acknowledge=False):
+    def _draft_monitor_status(self):
         with self.draft_monitor_lock:
             monitor = self.draft_monitor
             config = dict(self.draft_monitor_config)
@@ -2043,8 +2279,6 @@ class AgentDaemon:
                 "config": config,
                 "restore_error": self.draft_monitor_restore_error,
             }
-        if acknowledge and hasattr(monitor, "acknowledge_current"):
-            monitor.acknowledge_current()
         status = monitor.status()
         status["config"] = config
         status["restore_error"] = self.draft_monitor_restore_error
@@ -2063,16 +2297,6 @@ class AgentDaemon:
             return None
         return checker()
 
-    def _acknowledge_draft_revision(self, revision=None):
-        lock = getattr(self, "draft_monitor_lock", None)
-        if lock is None:
-            return
-        with lock:
-            monitor = getattr(self, "draft_monitor", None)
-        if monitor is None or not hasattr(monitor, "acknowledge_current"):
-            return
-        monitor.acknowledge_current(revision)
-
     def _raise_if_draft_pending(self, checkpoint):
         draft = self._pending_draft()
         if draft is None:
@@ -2087,7 +2311,53 @@ class AgentDaemon:
         return lambda: self._raise_if_draft_pending(checkpoint)
 
     def draft_status(self, params=None):
-        return {"ok": True, "draft_monitor": self._draft_monitor_status(acknowledge=True)}
+        return {"ok": True, "draft_monitor": self._draft_monitor_status()}
+
+    def acknowledge_draft(self, params):
+        """Explicitly acknowledge one observed draft revision without racing a newer one."""
+        if "revision" not in params:
+            raise AgentRequestError(
+                "acknowledge_draft requires the observed revision",
+                kind="missing_parameter",
+                details={"parameter": "revision"},
+                hint=(
+                    "Inspect draft_status, incorporate that exact draft revision, then "
+                    "pass revision to acknowledge_draft."
+                ),
+            )
+        try:
+            revision = int(params["revision"])
+        except (TypeError, ValueError):
+            raise AgentRequestError(
+                "draft revision must be a non-negative integer",
+                kind="invalid_draft_revision",
+            )
+        with self.draft_monitor_lock:
+            monitor = self.draft_monitor
+        if monitor is None:
+            raise AgentRequestError(
+                "draft monitor is not enabled",
+                kind="draft_monitor_not_configured",
+                hint="Call configure_draft_monitor before acknowledging a draft.",
+            )
+        current_revision = int(monitor.status().get("revision", 0))
+        if revision < 0 or revision > current_revision:
+            raise AgentRequestError(
+                "draft revision does not exist",
+                kind="invalid_draft_revision",
+                details={
+                    "requested_revision": revision,
+                    "current_revision": current_revision,
+                },
+                hint="Refresh draft_status and acknowledge only the revision you actually observed.",
+            )
+        acknowledged = monitor.acknowledge_current(revision)
+        return {
+            "ok": True,
+            "acknowledged_revision": int(acknowledged),
+            "current_revision": current_revision,
+            "draft_monitor": self._draft_monitor_status(),
+        }
 
     def wait_draft(self, params):
         with self.draft_monitor_lock:
@@ -2101,8 +2371,6 @@ class AgentDaemon:
         after_revision = params.get("after_revision", -1)
         timeout = min(60.0, max(0.0, float(params.get("timeout", 10.0))))
         outcome = monitor.wait_for_draft(int(after_revision), timeout)
-        if hasattr(monitor, "acknowledge_current"):
-            monitor.acknowledge_current(outcome.get("revision"))
         return {"ok": True, **outcome}
 
     def configure_context(self, params):
@@ -2667,9 +2935,9 @@ class AgentDaemon:
     def publish_watch_event(self, event):
         self.events.publish(event)
 
-    def visible_window_infos(self):
+    def visible_window_infos(self, include_minimized=False):
         windows = []
-        for hwnd in BASE.visible_top_windows():
+        for hwnd in BASE.visible_top_windows(include_minimized=include_minimized):
             try:
                 info = BASE.describe_window(hwnd)
             except Exception:
@@ -2678,7 +2946,22 @@ class AgentDaemon:
                 windows.append(info)
         return windows
 
-    def find_window_info(self, title_contains=None, window_hwnd=None, exact_title=None, pid=None):
+    @staticmethod
+    def describe_window(hwnd):
+        return BASE.describe_window(int(hwnd))
+
+    @staticmethod
+    def foreground_hwnd():
+        return int(BASE.user32.GetForegroundWindow() or 0)
+
+    def find_window_info(
+        self,
+        title_contains=None,
+        window_hwnd=None,
+        exact_title=None,
+        pid=None,
+        include_minimized=False,
+    ):
         matcher = {}
         if window_hwnd is not None:
             matcher["window_hwnd"] = int(window_hwnd)
@@ -2699,7 +2982,9 @@ class AgentDaemon:
         if window_hwnd is not None:
             wanted = int(window_hwnd)
             try:
-                available, _reason = window_availability(wanted)
+                available, reason = window_availability(wanted)
+                if include_minimized and reason == "window_minimized":
+                    available = True
             except Exception:
                 available = False
             if available:
@@ -2719,11 +3004,15 @@ class AgentDaemon:
             if not matches:
                 # Preserve the visible-window contract for stale/hidden handles
                 # and for callers that mock enumeration in tests.
-                windows = self.visible_window_infos()
+                windows = self.visible_window_infos(
+                    include_minimized=include_minimized
+                )
                 matches = [info for info in windows if int(info.get("hwnd", 0) or 0) == wanted]
             matched_by = "window_hwnd"
         else:
-            windows = self.visible_window_infos()
+            windows = self.visible_window_infos(
+                include_minimized=include_minimized
+            )
             needle = str(title_contains or "").strip().casefold()
             exact = str(exact_title or "").strip().casefold()
             for info in windows:
@@ -2989,11 +3278,39 @@ class AgentDaemon:
     def capture_fingerprint(self, region, grid):
         return self.capture_fingerprint_array(region, grid).tolist()
 
-    def _capture_ready_frame(self, region, timeout, params):
+    @staticmethod
+    def _observation_baseline_key(window_hwnd, region):
+        return (int(window_hwnd), tuple(int(v) for v in region))
+
+    def _remember_observation_baseline(self, window_hwnd, region, frame):
+        sample = np.asarray(_readiness_sample(frame), dtype=np.float32).copy()
+        key = self._observation_baseline_key(window_hwnd, region)
+        with self.observation_lock:
+            self.observation_baselines.pop(key, None)
+            self.observation_baselines[key] = sample
+            while len(self.observation_baselines) > MAX_OBSERVATION_BASELINES:
+                self.observation_baselines.popitem(last=False)
+
+    def _get_observation_baseline(self, window_hwnd, region):
+        key = self._observation_baseline_key(window_hwnd, region)
+        with self.observation_lock:
+            sample = self.observation_baselines.get(key)
+            if sample is None:
+                return None
+            self.observation_baselines.move_to_end(key)
+            return sample.copy()
+
+    def _capture_ready_frame(self, region, timeout, params, reference_sample=None):
         poll_interval = float(params.get("poll_interval", 0.12))
         wait_timeout = float(params.get("wait_timeout", 4.0))
         min_ready_frames = int(params.get("min_ready_frames", 2))
         ready_quiet_ms = float(params.get("ready_quiet_ms", 250.0))
+        require_transition_value = params.get("require_transition")
+        require_transition = (
+            reference_sample is not None
+            if require_transition_value is None
+            else bool(require_transition_value)
+        )
         stable_loading_value = params.get("stable_loading_grace", 1.25)
         stable_loading_grace = None if stable_loading_value is None else float(stable_loading_value)
         if not math.isfinite(poll_interval) or poll_interval < 0.02 or poll_interval > 2.0:
@@ -3023,6 +3340,10 @@ class AgentDaemon:
         ready = False
         timed_out = False
         stable_loading_candidate = False
+        ready_candidate_seen = False
+        reference_available = reference_sample is not None
+        transition_observed = not require_transition
+        transition_delta = None
         draft_check = self._draft_check("snapshot_wait_ready")
         while True:
             draft_check()
@@ -3033,7 +3354,18 @@ class AgentDaemon:
             attempts += 1
             last_frame = frame
             last_metrics = metrics
+            if (
+                require_transition
+                and not transition_observed
+                and reference_sample is not None
+            ):
+                transition_delta = _readiness_transition_delta(
+                    reference_sample, sample
+                )
+                if transition_delta["material"]:
+                    transition_observed = True
             if metrics["loading_candidate"]:
+                transition_observed = True
                 skipped_loading_frames += 1
                 ready_streak = 0
                 ready_streak_started_at = None
@@ -3063,7 +3395,13 @@ class AgentDaemon:
                 ready_streak += 1
                 stable_loading_since = None
                 quiet_elapsed_ms = (ready_streak_at - ready_streak_started_at) * 1000.0
-                if ready_streak >= min_ready_frames and quiet_elapsed_ms >= ready_quiet_ms:
+                stable_ready_candidate = bool(
+                    ready_streak >= min_ready_frames
+                    and quiet_elapsed_ms >= ready_quiet_ms
+                )
+                if stable_ready_candidate:
+                    ready_candidate_seen = True
+                if stable_ready_candidate and transition_observed:
                     ready = True
                     break
             previous_sample = sample
@@ -3076,6 +3414,8 @@ class AgentDaemon:
             outcome = "ready"
         elif stable_loading_candidate:
             outcome = "stable_loading_candidate"
+        elif require_transition and not transition_observed and ready_candidate_seen:
+            outcome = "unchanged_candidate"
         else:
             outcome = "timed_out"
         report = {
@@ -3084,6 +3424,11 @@ class AgentDaemon:
             "ready": bool(ready),
             "timed_out": bool(timed_out and not ready),
             "stable_loading_candidate": bool(stable_loading_candidate),
+            "ready_candidate": bool(ready_candidate_seen),
+            "reference_available": bool(reference_available),
+            "require_transition": bool(require_transition),
+            "transition_observed": bool(transition_observed),
+            "transition_delta": transition_delta,
             "attempts": attempts,
             "skipped_loading_frames": skipped_loading_frames,
             "loading_motion_events": loading_motion_events,
@@ -3146,15 +3491,31 @@ class AgentDaemon:
         include_image = bool(params.get("include_image", True))
         encoded = None
         readiness = None
+        observation_hwnd = int(target_window["hwnd"]) if target_window else None
         if include_image:
             if params.get("wait_ready") or params.get("skip_loading_frames"):
-                frame_copy, readiness = self._capture_ready_frame(region, timeout, params)
+                reference_sample = None
+                if observation_hwnd is not None and region is not None:
+                    reference_sample = self._get_observation_baseline(
+                        observation_hwnd, region
+                    )
+                frame_copy, readiness = self._capture_ready_frame(
+                    region,
+                    timeout,
+                    params,
+                    reference_sample=reference_sample,
+                )
             else:
                 with self.camera_lock:
                     frame_copy = self._copy_capture_region_locked(region, timeout=timeout)
             encoded = BASE.encode_frame(
                 frame_copy, region=None, max_width=max_width, quality=quality, fmt=fmt
             )
+            if observation_hwnd is not None and region is not None:
+                if readiness is None or readiness.get("ready"):
+                    self._remember_observation_baseline(
+                        observation_hwnd, region, frame_copy
+                    )
         cursor = BASE.cursor_position()
         foreground = BASE.describe_window(BASE.user32.GetForegroundWindow() or 0)
         screen = BASE.screen_info(include_cursor=False)
@@ -3248,6 +3609,599 @@ class AgentDaemon:
             )
         return result
 
+    @staticmethod
+    def _window_matcher_present(params):
+        return any(
+            params.get(key) is not None
+            for key in (
+                "window_hwnd", "hwnd", "window_title_contains",
+                "title_contains", "exact_title", "pid",
+            )
+        )
+
+    def _resolve_window_for_policy(self, params, bind=True, require_unique=True):
+        """Resolve an explicit matcher or the daemon's last bound target."""
+        params = params or {}
+        if self._window_matcher_present(params):
+            target = self.find_window_info(
+                title_contains=params.get(
+                    "window_title_contains", params.get("title_contains")
+                ),
+                window_hwnd=params.get("window_hwnd", params.get("hwnd")),
+                exact_title=params.get("exact_title"),
+                pid=params.get("pid"),
+                include_minimized=True,
+            )
+            if (
+                require_unique
+                and params.get("window_hwnd", params.get("hwnd")) is None
+                and int(target.get("match_count", 1)) > 1
+            ):
+                raise AgentRequestError(
+                    "window matcher is ambiguous",
+                    kind="window_match_ambiguous",
+                    details={
+                        "match_count": int(target.get("match_count", 1)),
+                        "resolved_hwnd": int(target["hwnd"]),
+                        "resolved_title": target.get("title"),
+                    },
+                    hint=(
+                        "Call list_windows and pass a specific window_hwnd before "
+                        "persisting or arranging the target."
+                    ),
+                )
+        else:
+            with self.window_policy_lock:
+                bound = dict(self.bound_window or {})
+            hwnd = bound.get("hwnd")
+            with self.stage_lock:
+                stage = dict(self.stage_config)
+            title = stage.get("target_title_contains")
+            if hwnd is None and stage.get("target_hwnd") is not None:
+                hwnd = stage.get("target_hwnd")
+            if hwnd is None and not title:
+                raise AgentRequestError(
+                    "window policy requires a matcher or an existing bound window",
+                    kind="window_matcher_required",
+                    hint=(
+                        "Call list_windows and pass window_hwnd to prepare_window "
+                        "once; subsequent window calls can reuse the binding."
+                    ),
+                )
+            target = self.find_window_info(
+                title_contains=title if hwnd is None else None,
+                window_hwnd=int(hwnd) if hwnd is not None else None,
+                include_minimized=True,
+            )
+            if (
+                require_unique
+                and hwnd is None
+                and int(target.get("match_count", 1)) > 1
+            ):
+                raise AgentRequestError(
+                    "configured stage target matches multiple windows",
+                    kind="window_match_ambiguous",
+                    details={"match_count": int(target.get("match_count", 1))},
+                    hint="Pass a specific window_hwnd to prepare_window once.",
+                )
+        if bind:
+            with self.window_policy_lock:
+                self.bound_window = {
+                    "hwnd": int(target["hwnd"]),
+                    "title": target.get("title"),
+                    "pid": int(target.get("pid", 0) or 0),
+                }
+        return target
+
+    def _resolve_agent_window(self, params=None):
+        params = params or {}
+        with self.stage_lock:
+            config = dict(self.stage_config)
+        explicit_hwnd = params.get("agent_hwnd")
+        explicit_title = params.get("agent_title_contains")
+        explicit_identity = explicit_hwnd is not None or bool(explicit_title)
+        if explicit_hwnd is not None:
+            hwnd = explicit_hwnd
+            title = explicit_title
+        elif explicit_title:
+            hwnd = None
+            title = explicit_title
+        else:
+            hwnd = config.get("agent_hwnd")
+            title = config.get("agent_title_contains")
+        if hwnd is None and not title:
+            return None
+        try:
+            return self.find_window_info(
+                title_contains=title,
+                window_hwnd=hwnd,
+                include_minimized=True,
+            )
+        except WindowNotFoundError:
+            if explicit_identity:
+                raise
+            return None
+
+    def _foreground_classification(self, target, agent=None):
+        fg_hwnd = int(BASE.user32.GetForegroundWindow() or 0)
+        fg_info = BASE.describe_window(fg_hwnd) if fg_hwnd else None
+        with self.stage_lock:
+            config = dict(self.stage_config)
+        agent_hwnd = int(agent["hwnd"]) if agent else config.get("agent_hwnd")
+        agent_title = str(config.get("agent_title_contains") or "").casefold()
+        title_casefold = str((fg_info or {}).get("title") or "").casefold()
+        if fg_hwnd and fg_hwnd == int(target["hwnd"]):
+            role = "target"
+        elif fg_hwnd and (
+            (agent_hwnd is not None and fg_hwnd == int(agent_hwnd))
+            or (agent_title and agent_title in title_casefold)
+        ):
+            role = "agent"
+        elif fg_hwnd:
+            role = "external"
+        else:
+            role = "none"
+        return {
+            "role": role,
+            "hwnd": fg_hwnd,
+            "info": fg_info,
+            "rect": list((fg_info or {}).get("rect") or []),
+            "title": (fg_info or {}).get("title"),
+        }
+
+    def _workspace_obstacles(self, target, agent=None):
+        """Return titled windows above the target, excluding the agent panel."""
+        infos = self.visible_window_infos()
+        target_hwnd = int(target["hwnd"])
+        agent_hwnd = int(agent["hwnd"]) if agent else None
+        obstacles = []
+        for info in infos:
+            hwnd = int(info.get("hwnd", 0) or 0)
+            if hwnd == target_hwnd:
+                break
+            if hwnd == agent_hwnd:
+                continue
+            if info.get("rect"):
+                obstacles.append(dict(info))
+        return obstacles
+
+    def _bind_stage_window(self, target, agent=None, preferred_layout=None):
+        with self.window_policy_lock:
+            self.bound_window = {
+                "hwnd": int(target["hwnd"]),
+                "title": target.get("title"),
+                "pid": int(target.get("pid", 0) or 0),
+            }
+        with self.stage_lock:
+            config = dict(self.stage_config)
+            config["target_hwnd"] = int(target["hwnd"])
+            if agent is not None:
+                config["agent_hwnd"] = int(agent["hwnd"])
+            elif config.get("agent_hwnd") is not None:
+                config["agent_hwnd"] = None
+            if preferred_layout in ("left_half", "right_half"):
+                config["preferred_layout"] = preferred_layout
+            elif config.get("preferred_layout") not in ("left_half", "right_half"):
+                config["preferred_layout"] = "right_half"
+            self.stage_config = config
+            self._stage_target_attempted = True
+            self.stage_mode = None
+            self.stage_resume_cursor = None
+            self.stage_cursor_at_agent = False
+        return config
+
+    def window_status(self, params=None):
+        params = params or {}
+        target = self._resolve_window_for_policy(params, bind=False, require_unique=True)
+        try:
+            agent = self._resolve_agent_window(params)
+        except Exception:
+            agent = None
+        work_area = self._work_area_bounds()
+        layout = window_layout_state(target.get("rect"), work_area)
+        foreground = self._foreground_classification(target, agent=agent)
+        with self.stage_lock:
+            config = dict(self.stage_config)
+        with self.window_policy_lock:
+            bound = dict(self.bound_window or {})
+        return {
+            "ok": True,
+            "target": target,
+            "bound_window": bound,
+            "agent": agent,
+            "work_area": work_area,
+            "layout": layout,
+            "foreground": foreground,
+            "safe_focus_points": safe_caption_focus_points(target.get("rect")),
+            "stage_config": {
+                key: config.get(key)
+                for key in (
+                    "agent_title_contains", "target_title_contains",
+                    "agent_hwnd", "target_hwnd", "preferred_layout",
+                )
+                if key in config
+            },
+        }
+
+    def prepare_window(self, params):
+        """Resolve, classify, arrange and optionally focus one target window."""
+        params = params or {}
+        target = self._resolve_window_for_policy(params, bind=True, require_unique=True)
+        agent = self._resolve_agent_window(params)
+        hwnd = int(target["hwnd"])
+        if agent is not None and int(agent["hwnd"]) == hwnd:
+            raise AgentRequestError(
+                "agent and target resolve to the same window",
+                kind="agent_target_same_window",
+                hint="Provide a distinct agent panel window and target window.",
+            )
+        before_rect = list(target.get("rect") or [])
+        work_area = self._work_area_bounds()
+        before_layout = window_layout_state(before_rect, work_area)
+        foreground_before = self._foreground_classification(target, agent=agent)
+        with self.stage_lock:
+            preferred = str(params.get(
+                "preferred_layout",
+                self.stage_config.get("preferred_layout", "right_half"),
+            )).lower()
+        if preferred not in ("left_half", "right_half"):
+            raise ValueError("preferred_layout must be right_half or left_half")
+        keep_valid = bool(params.get("keep_valid_layout", True))
+        respect_fullscreen = bool(params.get("respect_fullscreen", True))
+        dry_run = bool(params.get("dry_run", False))
+        gap = int(params.get("gap", 0))
+        occupied = {}
+        obstacles = []
+        plan_reason = None
+        chosen_layout = None
+        fullscreen_respected = bool(
+            respect_fullscreen and before_layout["kind"] == "fullscreen"
+        )
+        if not fullscreen_respected and (
+            agent is not None
+            or not keep_valid
+            or before_layout["kind"] not in ("left_half", "right_half")
+        ):
+            external_fg = foreground_before["role"] == "external"
+            obstacles = self._workspace_obstacles(target, agent=agent)
+            for layout_name in ("left_half", "right_half"):
+                foreground_info = foreground_occupancy(
+                    foreground_before["rect"],
+                    work_area,
+                    layout_name,
+                ) if external_fg else {
+                    "layout": layout_name,
+                    "occupied": False,
+                    "overlap_ratio": 0.0,
+                    "candidate_rect": layout_rect(work_area, layout_name),
+                }
+                obstacle_matches = []
+                for obstacle in obstacles:
+                    match = foreground_occupancy(
+                        obstacle.get("rect"),
+                        work_area,
+                        layout_name,
+                    )
+                    if match["occupied"]:
+                        obstacle_matches.append({
+                            "hwnd": int(obstacle.get("hwnd", 0) or 0),
+                            "title": obstacle.get("title"),
+                            "overlap_ratio": match["overlap_ratio"],
+                        })
+                occupied[layout_name] = {
+                    "layout": layout_name,
+                    "occupied": bool(
+                        foreground_info["occupied"] or obstacle_matches
+                    ),
+                    "overlap_ratio": foreground_info["overlap_ratio"],
+                    "candidate_rect": foreground_info["candidate_rect"],
+                    "obstacles": obstacle_matches,
+                }
+        if fullscreen_respected:
+            chosen_layout = "full"
+            plan_reason = "fullscreen_respected"
+        else:
+            occupied_layouts = [
+                name for name in ("left_half", "right_half")
+                if (occupied.get(name) or {}).get("occupied")
+            ]
+            if agent is not None and occupied_layouts:
+                return {
+                    "ok": False,
+                    "deferred": True,
+                    "reason": "paired_workspace_occupied",
+                    "occupied_layouts": occupied_layouts,
+                    "target": target,
+                    "work_area": work_area,
+                    "layout_before": before_layout,
+                    "foreground_before": foreground_before,
+                    "obstacles": obstacles,
+                    "occupancy": occupied,
+                    "hint": (
+                        "A full paired split needs both halves. Wait until the "
+                        "external foreground/obstacle leaves before arranging."
+                    ),
+                }
+            if keep_valid and before_layout["kind"] in ("left_half", "right_half"):
+                chosen_layout = before_layout["kind"]
+                plan_reason = "valid_layout_preserved"
+            else:
+                chosen_layout, plan_reason = choose_unoccupied_layout(
+                    preferred, occupied
+                )
+                if chosen_layout is None:
+                    return {
+                        "ok": False,
+                        "deferred": True,
+                        "reason": plan_reason,
+                        "target": target,
+                        "work_area": work_area,
+                        "layout_before": before_layout,
+                        "foreground_before": foreground_before,
+                        "obstacles": obstacles,
+                        "occupancy": occupied,
+                        "hint": (
+                            "An external foreground window covers both half-screen "
+                            "candidates; wait or let the human finish before arranging."
+                        ),
+                    }
+        planned_rect = None
+        if chosen_layout in ("left_half", "right_half"):
+            planned_rect = layout_rect(work_area, chosen_layout, gap=gap)
+        if dry_run:
+            self._bind_stage_window(target, agent=agent, preferred_layout=chosen_layout)
+            return {
+                "ok": True,
+                "dry_run": True,
+                "reason": plan_reason,
+                "target": target,
+                "work_area": work_area,
+                "layout_before": before_layout,
+                "chosen_layout": chosen_layout,
+                "planned_rect": planned_rect,
+                "foreground_before": foreground_before,
+                "obstacles": obstacles,
+                "occupancy": occupied,
+            }
+        arrangement = None
+        if chosen_layout in ("left_half", "right_half") and plan_reason != "valid_layout_preserved":
+            arrangement = self.arrange_window({
+                "window_hwnd": hwnd,
+                "layout": chosen_layout,
+                "gap": gap,
+            })
+            target_after = arrangement.get("target") or BASE.describe_window(hwnd)
+            arranged = True
+        else:
+            target_after = BASE.describe_window(hwnd)
+            arranged = False
+        after_rect = list(target_after.get("rect") or [])
+        after_layout = window_layout_state(after_rect, work_area)
+        effective = bool(
+            chosen_layout == "full"
+            and after_layout["kind"] == "fullscreen"
+            or chosen_layout in ("left_half", "right_half")
+            and after_layout["kind"] == chosen_layout
+        )
+        stage_config = self._bind_stage_window(
+            target_after,
+            agent=agent,
+            preferred_layout=chosen_layout,
+        )
+        agent_after = None
+        planned_agent_rect = None
+        split_fit = None
+        partition = None
+        partition_ok = True
+        agent_placed = None
+        if (
+            effective
+            and chosen_layout in ("left_half", "right_half")
+            and agent is not None
+        ):
+            agent_placed, planned_agent_rect, split_fit = self._place_agent(
+                int(agent["hwnd"]),
+                hwnd,
+                stage_config,
+                "split",
+                target_rect=after_rect,
+            )
+            time.sleep(0.08)
+            agent_placed, planned_agent_rect, split_fit, target_after = (
+                self._reconcile_split_placement(
+                    int(agent["hwnd"]),
+                    hwnd,
+                    stage_config,
+                    "split",
+                    hwnd,
+                    agent_placed,
+                    planned_agent_rect,
+                    split_fit,
+                )
+            )
+            target_after = target_after or BASE.describe_window(hwnd)
+            agent_after = BASE.describe_window(int(agent["hwnd"]))
+            after_rect = list(target_after.get("rect") or [])
+            after_layout = window_layout_state(after_rect, work_area)
+            partition = two_window_partition_metrics(
+                agent_after.get("rect"),
+                target_after.get("rect"),
+                work_area,
+            )
+            split_fit = dict(split_fit or {})
+            split_fit["observed_partition"] = partition
+            split_fit["observed_no_overlap"] = bool(
+                partition.get("no_overlap")
+            )
+            split_fit["observed_full_coverage"] = bool(
+                partition.get("covered")
+            )
+            split_fit["observed_coverage_ratio"] = partition.get(
+                "coverage_ratio"
+            )
+            split_fit["observed_horizontal_gap_px"] = partition.get(
+                "horizontal_gap_px"
+            )
+            partition_ok = bool(partition.get("ok"))
+        focus_result = None
+        if params.get("focus") and effective and partition_ok:
+            focus_result = self._focus_window_internal(
+                target_after,
+                agent=agent,
+                params=params,
+            )
+        result = {
+            "ok": bool(
+                effective
+                and partition_ok
+                and (arrangement is None or arrangement.get("ok", True))
+            ),
+            "reason": plan_reason,
+            "arranged": arranged,
+            "mode": "fullscreen" if chosen_layout == "full" else "split",
+            "chosen_layout": chosen_layout,
+            "planned_rect": planned_rect,
+            "target_before": target,
+            "target_after": target_after,
+            "work_area": work_area,
+            "layout_before": before_layout,
+            "layout_after": after_layout,
+            "foreground_before": foreground_before,
+            "obstacles": obstacles,
+            "occupancy": occupied,
+            "arrangement": arrangement,
+            "agent_before": agent,
+            "agent_after": agent_after,
+            "agent_placed": agent_placed,
+            "planned_agent_rect": planned_agent_rect,
+            "split_fit": split_fit,
+            "partition": partition,
+            "focus": focus_result,
+        }
+        if not result["ok"]:
+            result["hint"] = (
+                "The observed target geometry or two-window partition did not "
+                "satisfy the selected policy. Inspect layout_after, partition, "
+                "and arrangement before continuing."
+            )
+        return result
+
+    def _focus_window_internal(self, target, agent=None, params=None):
+        params = params or {}
+        hwnd = int(target["hwnd"])
+        foreground = self._foreground_classification(target, agent=agent)
+        if foreground["role"] == "target":
+            return {
+                "ok": True,
+                "focused": True,
+                "method": "already_foreground",
+                "foreground": foreground,
+            }
+        allow_steal = bool(
+            params.get("allow_foreground_steal")
+            or params.get("respect_external_foreground") is False
+        )
+        if foreground["role"] == "external" and not allow_steal:
+            return {
+                "ok": False,
+                "deferred": True,
+                "reason": "external_foreground_active",
+                "foreground": foreground,
+            }
+        focus_method = str(params.get("focus_method", "visible_click")).lower()
+        if focus_method == "set_foreground":
+            if foreground["role"] == "external" and not allow_steal:
+                return {
+                    "ok": False,
+                    "deferred": True,
+                    "reason": "external_foreground_active",
+                    "foreground": foreground,
+                }
+            force_foreground(hwnd)
+            current = self._foreground_classification(target, agent=agent)
+            return {
+                "ok": current["role"] == "target",
+                "focused": current["role"] == "target",
+                "method": "set_foreground",
+                "foreground": current,
+            }
+        rect_before = list(BASE.describe_window(hwnd).get("rect") or [])
+        points = safe_caption_focus_points(rect_before)
+        selected = None
+        for point in points:
+            if root_window_at(point[0], point[1]) == hwnd:
+                selected = point
+                break
+        if selected is None:
+            if allow_steal:
+                force_foreground(hwnd)
+                current = self._foreground_classification(target, agent=agent)
+                return {
+                    "ok": current["role"] == "target",
+                    "focused": current["role"] == "target",
+                    "method": "set_foreground_fallback",
+                    "foreground": current,
+                }
+            return {
+                "ok": False,
+                "deferred": True,
+                "reason": "no_visible_caption_focus_point",
+                "foreground": foreground,
+                "candidate_points": points,
+            }
+        self.begin_agent_input()
+        try:
+            self._raise_if_draft_pending("before_focus_click")
+            draft_check = self._draft_check("during_focus_click")
+            telemetry = instrumented_move_to(
+                float(selected[0]),
+                float(selected[1]),
+                float(params.get("focus_move_duration", 0.3)),
+                settle_ms=float(params.get("focus_settle_ms", 80.0)),
+                deviation_tolerance=20.0,
+                final_tolerance=8.0,
+                interrupt_check=draft_check,
+            )
+            current_fg = self._foreground_classification(target, agent=agent)
+            rect_now = list(BASE.describe_window(hwnd).get("rect") or [])
+            if (
+                not telemetry.get("pointer_on_target")
+                or current_fg["role"] == "external"
+                or rect_now != rect_before
+                or root_window_at(selected[0], selected[1]) != hwnd
+            ):
+                return {
+                    "ok": False,
+                    "deferred": True,
+                    "reason": "focus_click_suppressed",
+                    "point": selected,
+                    "motion": telemetry,
+                    "foreground": current_fg,
+                    "rect_before": rect_before,
+                    "rect_now": rect_now,
+                }
+            draft_check()
+            BASE.mouse_button("left", count=1, interval=0.08)
+            time.sleep(0.18)
+        finally:
+            self.end_agent_input()
+        current = self._foreground_classification(target, agent=agent)
+        return {
+            "ok": current["role"] == "target",
+            "focused": current["role"] == "target",
+            "method": "visible_caption_click",
+            "point": selected,
+            "motion": telemetry,
+            "foreground": current,
+        }
+
+    def focus_window(self, params):
+        params = params or {}
+        target = self._resolve_window_for_policy(params, bind=True, require_unique=True)
+        agent = self._resolve_agent_window(params)
+        self._bind_stage_window(target, agent=agent)
+        return self._focus_window_internal(target, agent=agent, params=params)
+
     def activate_window(self, params):
         title = str(params.get("title_contains", "")).strip()
         pid = params.get("pid")
@@ -3337,6 +4291,7 @@ class AgentDaemon:
             )
         x, y, width = layouts[layout]
         height = work_height
+        minimized_restore = restore_minimized_without_activation(user32, hwnd)
         restore_state = restore_maximized_without_activation(user32, hwnd)
         if restore_state["restored"]:
             time.sleep(0.05)
@@ -3369,6 +4324,7 @@ class AgentDaemon:
             "rect_after": after_rect,
             "work_area": work_area,
             "placement_effective": bool(placement_effective),
+            "minimized_restore": minimized_restore,
             "maximized_restore": restore_state,
             "foreground_before_hwnd": foreground_before_hwnd,
             "foreground_after_hwnd": foreground_after_hwnd,
@@ -3388,6 +4344,17 @@ class AgentDaemon:
             for key in ("agent_title_contains", "target_title_contains"):
                 if key in params and str(params[key]).strip():
                     config[key] = str(params[key]).strip()
+            for key in ("agent_hwnd", "target_hwnd"):
+                if key in params:
+                    value = params.get(key)
+                    config[key] = None if value is None else int(value)
+                    if config[key] is not None and config[key] <= 0:
+                        raise ValueError("%s must be a positive window handle" % key)
+            if "preferred_layout" in params:
+                preferred = str(params["preferred_layout"]).strip().lower()
+                if preferred not in ("right_half", "left_half"):
+                    raise ValueError("preferred_layout must be right_half or left_half")
+                config["preferred_layout"] = preferred
             if "agent_size" in params:
                 size = [int(v) for v in params["agent_size"]]
                 if len(size) != 2 or size[0] < 200 or size[1] < 200:
@@ -3430,20 +4397,7 @@ class AgentDaemon:
         return [0, 0, int(BASE.user32.GetSystemMetrics(0)), int(BASE.user32.GetSystemMetrics(1))]
 
     def _is_fullscreen_rect(self, rect, work_area):
-        if not rect or len(rect) != 4:
-            return False
-        width = int(rect[2]) - int(rect[0])
-        height = int(rect[3]) - int(rect[1])
-        work_width = work_area[2] - work_area[0]
-        work_height = work_area[3] - work_area[1]
-        return (
-            width >= work_width * 0.90
-            and height >= work_height * 0.90
-            and int(rect[0]) <= work_area[0] + 16
-            and int(rect[1]) <= work_area[1] + 16
-            and int(rect[2]) >= work_area[2] - 16
-            and int(rect[3]) >= work_area[3] - 16
-        )
+        return policy_rect_is_fullscreen(rect, work_area)
 
     def _agent_rect(self, config):
         width, height = [int(v) for v in config["agent_size"]]
@@ -3472,17 +4426,48 @@ class AgentDaemon:
     def _stage_windows(self):
         with self.stage_lock:
             config = dict(self.stage_config)
-        if not config.get("agent_title_contains") or not config.get("target_title_contains"):
+        if (
+            not config.get("agent_title_contains")
+            and config.get("agent_hwnd") is None
+        ) or (
+            not config.get("target_title_contains")
+            and config.get("target_hwnd") is None
+        ):
             raise AgentRequestError(
-                "stage requires agent_title_contains and target_title_contains",
+                "stage requires agent and target window identity",
                 kind="stage_not_configured",
-                hint="Call configure_stage with the agent and target window titles before using stage methods.",
+                hint=(
+                    "Call configure_stage or prepare_window with agent/target window "
+                    "handles or title matchers before using stage methods."
+                ),
             )
-        agent = self.find_window_info(title_contains=config["agent_title_contains"])
-        target = self.find_window_info(title_contains=config["target_title_contains"])
+        agent = self.find_window_info(
+            title_contains=config.get("agent_title_contains"),
+            window_hwnd=config.get("agent_hwnd"),
+            include_minimized=True,
+        )
+        target = self.find_window_info(
+            title_contains=config.get("target_title_contains"),
+            window_hwnd=config.get("target_hwnd"),
+            include_minimized=True,
+        )
+        if int(agent["hwnd"]) == int(target["hwnd"]):
+            raise AgentRequestError(
+                "stage agent and target resolve to the same window",
+                kind="agent_target_same_window",
+                hint="Configure distinct agent and target window identities.",
+            )
         return config, agent, target
 
-    def _place_agent(self, agent_hwnd, insert_after_hwnd, config, mode, target_rect=None):
+    def _place_agent(
+        self,
+        agent_hwnd,
+        insert_after_hwnd,
+        config,
+        mode,
+        target_rect=None,
+        preserve_zorder=False,
+    ):
         split_fit = None
         if mode == "split":
             work_area = self._work_area_bounds()
@@ -3492,40 +4477,102 @@ class AgentDaemon:
             height = bottom - y
         else:
             x, y, width, height = self._agent_rect(config)
+        minimized_restore = restore_minimized_without_activation(
+            BASE.user32, agent_hwnd
+        )
+        maximized_restore = restore_maximized_without_activation(
+            BASE.user32, agent_hwnd
+        )
+        if minimized_restore.get("restored") or maximized_restore.get("restored"):
+            time.sleep(0.05)
         SWP_NOACTIVATE = 0x0010
         SWP_SHOWWINDOW = 0x0040
+        SWP_NOZORDER = 0x0004 if preserve_zorder else 0
         placed = BASE.user32.SetWindowPos(
             int(agent_hwnd), int(insert_after_hwnd), int(x), int(y), int(width), int(height),
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOZORDER,
         )
+        if split_fit is not None:
+            split_fit = dict(split_fit)
+            split_fit["agent_restore"] = {
+                "minimized": minimized_restore,
+                "maximized": maximized_restore,
+            }
         return bool(placed), [int(x), int(y), int(x) + int(width), int(y) + int(height)], split_fit
 
     def _reconcile_split_placement(
         self, agent_hwnd, insert_after_hwnd, config, mode, target_hwnd,
         placed, planned_rect, split_fit,
     ):
-        """Re-apply adaptive split if the target settled to a different width."""
+        """Re-apply split until the observed windows cover the workspace without overlap."""
         if mode != "split" or split_fit is None or target_hwnd is None:
             return placed, planned_rect, split_fit, None
         target_live = BASE.describe_window(int(target_hwnd))
         work_area = self._work_area_bounds()
         replanned, refreshed_fit = compute_split_agent_rect(work_area, target_live.get("rect"))
+        refreshed_fit = dict(refreshed_fit)
+        if split_fit.get("agent_restore") is not None:
+            refreshed_fit["agent_restore"] = split_fit["agent_restore"]
         agent_live = BASE.describe_window(int(agent_hwnd))
-        overlap_px = rect_horizontal_overlap_px(agent_live.get("rect"), target_live.get("rect"))
+        partition = two_window_partition_metrics(
+            agent_live.get("rect"),
+            target_live.get("rect"),
+            work_area,
+        )
+
+        def with_observed_partition(fit, metrics):
+            enriched = dict(fit or {})
+            enriched["observed_partition"] = metrics
+            enriched["observed_overlap_px"] = int(
+                metrics.get("horizontal_overlap_px", 0)
+            )
+            enriched["observed_no_overlap"] = bool(
+                metrics.get("no_overlap")
+            )
+            enriched["observed_full_coverage"] = bool(
+                metrics.get("covered")
+            )
+            enriched["observed_coverage_ratio"] = metrics.get(
+                "coverage_ratio"
+            )
+            enriched["observed_horizontal_gap_px"] = metrics.get(
+                "horizontal_gap_px"
+            )
+            return enriched
+
+        refreshed_fit = with_observed_partition(refreshed_fit, partition)
         needs_refresh = replanned != planned_rect
-        if refreshed_fit.get("adaptive") and overlap_px > 3:
+        if refreshed_fit.get("adaptive") and not partition.get("ok"):
             needs_refresh = True
         if not needs_refresh:
-            return placed, planned_rect, split_fit, target_live
-        replanted, replanned, refreshed_fit = self._place_agent(
-            agent_hwnd, insert_after_hwnd, config, mode, target_rect=target_live.get("rect")
-        )
-        time.sleep(0.05)
+            return placed, planned_rect, refreshed_fit, target_live
+        replanted = False
+        for _attempt in range(2):
+            replanted, replanned, refreshed_fit = self._place_agent(
+                agent_hwnd,
+                insert_after_hwnd,
+                config,
+                mode,
+                target_rect=target_live.get("rect"),
+            )
+            time.sleep(0.10)
+            agent_live = BASE.describe_window(int(agent_hwnd))
+            target_live = BASE.describe_window(int(target_hwnd))
+            partition = two_window_partition_metrics(
+                agent_live.get("rect"),
+                target_live.get("rect"),
+                work_area,
+            )
+            refreshed_fit = with_observed_partition(
+                refreshed_fit, partition
+            )
+            if partition.get("ok"):
+                break
         return (
             bool(placed and replanted),
             replanned,
             refreshed_fit,
-            BASE.describe_window(int(target_hwnd)),
+            target_live,
         )
 
     def _move_pointer_smooth(self, target, minimum_duration=0.15):
@@ -3548,29 +4595,163 @@ class AgentDaemon:
         left, top, right, bottom = [int(v) for v in rect]
         return [left + max(1, (right - left)) // 2, top + max(1, (bottom - top)) * 55 // 100]
 
+    def _sync_followed_right_target(self, agent=None):
+        with self.stage_lock:
+            config = dict(self.stage_config)
+        if not config.get("follow_right_half"):
+            return None
+        if agent is None:
+            agent = self.find_window_info(
+                title_contains=config.get("agent_title_contains"),
+                window_hwnd=config.get("agent_hwnd"),
+                include_minimized=True,
+            )
+        agent_hwnd = int(agent["hwnd"])
+        work_area = self._work_area_bounds()
+        follower_status = self.workspace_follower_status()
+        current_mode = follower_status.get("current_mode")
+        current_target = follower_status.get("current_target_hwnd")
+        selection = select_follow_workspace_mode(
+            self.visible_window_infos(),
+            work_area,
+            foreground_hwnd=self.foreground_hwnd(),
+            agent_hwnd=agent_hwnd,
+            edge_tolerance=int(config.get("right_edge_tolerance", 40)),
+            min_agent_width=200,
+            keep_fullscreen=current_mode == "fullscreen" and bool(
+                follower_status.get("running")
+            ),
+            fullscreen_hwnd=(
+                current_target if current_mode == "fullscreen" else None
+            ),
+        )
+        if selection is None:
+            return {
+                "configured": True,
+                "changed": False,
+                "reason": "no_right_anchored_window",
+            }
+        target = selection["window"]
+        target_hwnd = int(target["hwnd"])
+        with self.stage_lock:
+            previous = self.stage_config.get("target_hwnd")
+            self.stage_config["agent_hwnd"] = agent_hwnd
+            self.stage_config["target_hwnd"] = target_hwnd
+            if selection["mode"] == "split":
+                self.stage_config["preferred_layout"] = "right_half"
+            changed = previous != target_hwnd
+            if changed:
+                self._stage_target_attempted = True
+                self.stage_mode = (
+                    "fullscreen"
+                    if selection["mode"] == "fullscreen"
+                    else "split"
+                )
+                self.stage_resume_cursor = None
+                self.stage_cursor_at_agent = False
+        return {
+            "configured": True,
+            "changed": bool(changed),
+            "mode": selection["mode"],
+            "target_hwnd": target_hwnd,
+            "target_title": target.get("title"),
+            "target_rect": target.get("rect"),
+            "agent_complement_rect": selection.get("agent_complement_rect"),
+            "selection": selection,
+        }
+
     def execution_stage(self, params=None):
         """Position configured stage windows for the execution phase."""
         params = params or {}
+        follow_sync = self._sync_followed_right_target()
         config, agent, target = self._stage_windows()
         agent_hwnd = int(agent["hwnd"])
         target_hwnd = int(target["hwnd"])
         before_fg = int(BASE.user32.GetForegroundWindow() or 0)
+        foreground_before = self._foreground_classification(target, agent=agent)
+        allow_takeover = bool(
+            params.get("allow_foreground_takeover", False)
+            or params.get("respect_external_foreground") is False
+        )
+        if foreground_before["role"] == "external" and not allow_takeover:
+            return {
+                "ok": False,
+                "deferred": True,
+                "deferred_reason": "external_foreground_active",
+                "mode": "deferred",
+                "foreground_before": foreground_before,
+                "foreground_before_hwnd": before_fg,
+                "agent_before": agent,
+                "target_after": BASE.describe_window(target_hwnd),
+                "config": config,
+            }
         with self.stage_lock:
             already_attempted = bool(self._stage_target_attempted)
+        work_area = self._work_area_bounds()
+        target_before = BASE.describe_window(target_hwnd)
+        layout_before = window_layout_state(target_before.get("rect"), work_area)
         target_arranged = None
-        if (not already_attempted) or bool(params.get("retry_layout")):
-            target_arranged = self.arrange_window({"window_hwnd": target_hwnd, "layout": "right_half", "gap": 0})
+        repair_reason = None
+        preferred_layout = str(
+            config.get("preferred_layout", "right_half")
+        ).lower()
+        if preferred_layout not in ("left_half", "right_half"):
+            preferred_layout = "right_half"
+        retry_layout = bool(params.get("retry_layout"))
+        respect_fullscreen = bool(params.get("respect_fullscreen", True))
+        should_arrange = False
+        if retry_layout:
+            should_arrange = True
+            repair_reason = "explicit_retry_layout"
+        elif not already_attempted:
+            if layout_before["kind"] == "fullscreen" and respect_fullscreen:
+                repair_reason = "fullscreen_respected"
+            else:
+                should_arrange = True
+                repair_reason = "first_stage_layout"
+        elif layout_before["needs_repair"]:
+            if layout_before["kind"] == "fullscreen" and respect_fullscreen:
+                repair_reason = "fullscreen_respected"
+            else:
+                should_arrange = True
+                repair_reason = "window_layout_repaired"
+        if should_arrange:
+            target_arranged = self.arrange_window({
+                "window_hwnd": target_hwnd,
+                "layout": preferred_layout,
+                "gap": 0,
+            })
             with self.stage_lock:
                 self._stage_target_attempted = True
             time.sleep(0.25)
+        elif not already_attempted:
+            with self.stage_lock:
+                self._stage_target_attempted = True
         target_after = BASE.describe_window(target_hwnd)
-        work_area = self._work_area_bounds()
-        fullscreen = self._is_fullscreen_rect(target_after.get("rect"), work_area)
+        layout_after = window_layout_state(target_after.get("rect"), work_area)
+        fullscreen = layout_after["kind"] == "fullscreen"
         mode = "fullscreen" if fullscreen else "split"
+        agent_restore = restore_minimized_without_activation(
+            BASE.user32, agent_hwnd
+        )
         placed, planned_rect, split_fit = self._place_agent(
             agent_hwnd, target_hwnd, config, mode, target_rect=target_after.get("rect")
         )
         time.sleep(0.08)
+        foreground_now = self._foreground_classification(target, agent=agent)
+        if foreground_now["role"] == "external" and not allow_takeover:
+            return {
+                "ok": False,
+                "deferred": True,
+                "deferred_reason": "external_foreground_active",
+                "mode": "deferred",
+                "foreground_before": foreground_before,
+                "foreground_now": foreground_now,
+                "agent_before": agent,
+                "agent_after": BASE.describe_window(agent_hwnd),
+                "target_after": target_after,
+                "config": config,
+            }
         force_foreground(target_hwnd)
         deadline = time.monotonic() + 1.0
         while time.monotonic() < deadline and int(BASE.user32.GetForegroundWindow() or 0) != target_hwnd:
@@ -3590,41 +4771,99 @@ class AgentDaemon:
         current_fg = int(BASE.user32.GetForegroundWindow() or 0)
         split_fit_ok = True
         if split_fit is not None:
-            overlap_px = rect_horizontal_overlap_px(agent_after.get("rect"), target_after.get("rect"))
+            partition = two_window_partition_metrics(
+                agent_after.get("rect"),
+                target_after.get("rect"),
+                work_area,
+            )
             split_fit = dict(split_fit)
-            split_fit["observed_overlap_px"] = int(overlap_px)
-            split_fit["observed_no_overlap"] = bool(overlap_px <= 3)
-            split_fit_ok = bool((not split_fit["adaptive"]) or split_fit["observed_no_overlap"])
+            split_fit["observed_partition"] = partition
+            split_fit["observed_overlap_px"] = int(
+                partition.get("horizontal_overlap_px", 0)
+            )
+            split_fit["observed_no_overlap"] = bool(
+                partition.get("no_overlap")
+            )
+            split_fit["observed_full_coverage"] = bool(
+                partition.get("covered")
+            )
+            split_fit["observed_coverage_ratio"] = partition.get(
+                "coverage_ratio"
+            )
+            split_fit["observed_horizontal_gap_px"] = partition.get(
+                "horizontal_gap_px"
+            )
+            split_fit_ok = bool(partition.get("ok"))
         with self.stage_lock:
             self.stage_mode = mode
         return {
             "ok": bool(placed) and current_fg == target_hwnd and split_fit_ok,
             "mode": mode,
             "target_fullscreen": fullscreen,
+            "target_layout_before": layout_before,
+            "target_layout_after": layout_after,
+            "layout_decision": repair_reason,
+            "agent_minimized_restore": agent_restore,
             "target_arranged": target_arranged,
             "planned_agent_rect": planned_rect,
             "split_fit": split_fit,
             "cursor_restore": cursor_restore,
             "foreground_before_hwnd": before_fg,
+            "foreground_before": foreground_before,
             "foreground_after_hwnd": current_fg,
             "foreground_after_title": BASE.window_title(current_fg) if current_fg else "",
             "agent_before": agent,
             "agent_after": agent_after,
             "target_after": target_after,
             "config": config,
+            "workspace_follow_sync": follow_sync,
         }
 
     def thinking_stage(self, params=None):
         """Position and focus the configured stage windows for the thinking phase."""
+        follow_sync = self._sync_followed_right_target()
         with self.stage_lock:
             config = dict(self.stage_config)
-        agent = self.find_window_info(title_contains=config["agent_title_contains"])
+        agent = self.find_window_info(
+            title_contains=config.get("agent_title_contains"),
+            window_hwnd=config.get("agent_hwnd"),
+            include_minimized=True,
+        )
         try:
-            target = self.find_window_info(title_contains=config["target_title_contains"])
+            target = self.find_window_info(
+                title_contains=config.get("target_title_contains"),
+                window_hwnd=config.get("target_hwnd"),
+                include_minimized=True,
+            )
         except Exception:
             target = None
         agent_hwnd = int(agent["hwnd"])
         before_fg = int(BASE.user32.GetForegroundWindow() or 0)
+        foreground_before = self._foreground_classification(
+            target or {"hwnd": 0}, agent=agent
+        )
+        allow_takeover = bool(
+            params.get("allow_foreground_takeover", False)
+            or params.get("respect_external_foreground") is False
+        )
+        if foreground_before["role"] == "external" and not allow_takeover:
+            return {
+                "ok": False,
+                "deferred": True,
+                "deferred_reason": "external_foreground_active",
+                "mode": "deferred",
+                "display_mode": "yielded_external_foreground",
+                "foreground_before": foreground_before,
+                "foreground_before_hwnd": before_fg,
+                "foreground_after_hwnd": before_fg,
+                "foreground_after_title": (foreground_before.get("info") or {}).get("title"),
+                "agent_after": BASE.describe_window(agent_hwnd),
+                "target_after": (
+                    BASE.describe_window(int(target["hwnd"])) if target else None
+                ),
+                "target": target,
+                "config": config,
+            }
         cursor_before = BASE.cursor_position()
         if not self.stage_cursor_at_agent:
             self.stage_resume_cursor = [int(cursor_before[0]), int(cursor_before[1])]
@@ -3674,11 +4913,51 @@ class AgentDaemon:
         if target is not None:
             target_after = BASE.describe_window(int(target["hwnd"]))
         if split_fit is not None:
-            overlap_px = rect_horizontal_overlap_px(agent_after.get("rect"), (target_after or {}).get("rect"))
+            partition = two_window_partition_metrics(
+                agent_after.get("rect"),
+                (target_after or {}).get("rect"),
+                work_area,
+            )
             split_fit = dict(split_fit)
-            split_fit["observed_overlap_px"] = int(overlap_px)
-            split_fit["observed_no_overlap"] = bool(overlap_px <= 3)
-            split_fit_ok = bool((not split_fit["adaptive"]) or split_fit["observed_no_overlap"])
+            split_fit["observed_partition"] = partition
+            split_fit["observed_overlap_px"] = int(
+                partition.get("horizontal_overlap_px", 0)
+            )
+            split_fit["observed_no_overlap"] = bool(
+                partition.get("no_overlap")
+            )
+            split_fit["observed_full_coverage"] = bool(
+                partition.get("covered")
+            )
+            split_fit["observed_coverage_ratio"] = partition.get(
+                "coverage_ratio"
+            )
+            split_fit["observed_horizontal_gap_px"] = partition.get(
+                "horizontal_gap_px"
+            )
+            split_fit_ok = bool(partition.get("ok"))
+        if not split_fit_ok:
+            current_fg = int(BASE.user32.GetForegroundWindow() or 0)
+            with self.stage_lock:
+                self.stage_mode = mode
+            return {
+                "ok": False,
+                "geometry_failed": True,
+                "mode": mode,
+                "display_mode": "split_geometry_invalid",
+                "planned_agent_rect": planned_rect,
+                "split_fit": split_fit,
+                "cursor_before": [int(cursor_before[0]), int(cursor_before[1])],
+                "cursor_move": None,
+                "foreground_before_hwnd": before_fg,
+                "foreground_after_hwnd": current_fg,
+                "foreground_after_title": BASE.window_title(current_fg) if current_fg else "",
+                "agent_after": agent_after,
+                "target_after": target_after,
+                "target": target,
+                "config": config,
+                "workspace_follow_sync": follow_sync,
+            }
         hover_point = self._agent_hover_point(agent_after.get("rect"))
         cursor_move = self._move_pointer_smooth(hover_point, minimum_duration=0.15)
         self.stage_cursor_at_agent = True
@@ -3702,6 +4981,7 @@ class AgentDaemon:
             "target_after": target_after,
             "target": target,
             "config": config,
+            "workspace_follow_sync": follow_sync,
         }
 
     def _prune_finished_jobs_locked(self):
@@ -3719,7 +4999,10 @@ class AgentDaemon:
         self.jobs_evicted += removed
         return removed
 
-    def _new_job(self, op, params):
+    def _in_staged_execution(self):
+        return int(getattr(self._execution_context, "staged_depth", 0)) > 0
+
+    def _new_job(self, op, params, auto_stage=False):
         with self.jobs_lock:
             pending = sum(
                 1 for job in self.jobs.values()
@@ -3745,6 +5028,8 @@ class AgentDaemon:
                 "finished_ms": None,
                 "result": None,
                 "error": None,
+                "auto_stage": bool(auto_stage and not self._in_staged_execution()),
+                "stage": None,
                 "event": threading.Event(),
             }
             self.jobs[job_id] = job
@@ -3757,7 +5042,35 @@ class AgentDaemon:
         # A daemon has one physical cursor and keyboard. Serialize complete
         # actions so concurrent async requests cannot interleave input streams.
         with self.action_lock:
-            self._run_job_serialized(job)
+            try:
+                self._run_job_serialized(job)
+            finally:
+                if job.get("auto_stage"):
+                    stage = dict(job.get("stage") or {})
+                    try:
+                        stage_params = job.get("params") or {}
+                        thinking_params = {}
+                        for key in (
+                            "allow_foreground_takeover",
+                            "respect_external_foreground",
+                        ):
+                            if key in stage_params:
+                                thinking_params[key] = stage_params[key]
+                        stage["thinking"] = self.thinking_stage(thinking_params)
+                    except Exception as error:
+                        stage["thinking"] = {
+                            "ok": False,
+                            "error": serialize_error(error),
+                        }
+                    job["stage"] = stage
+                job["event"].set()
+                self.events.publish({
+                    "type": "job",
+                    "job_id": job["id"],
+                    "op": job["op"],
+                    "status": job["status"],
+                    "stage_managed": bool(job.get("auto_stage")),
+                })
 
     def _run_job_serialized(self, job):
         params = job["params"]
@@ -3768,6 +5081,27 @@ class AgentDaemon:
                 job["status"] = "running"
                 job["started_ms"] = now_ms()
             op = job["op"]
+            if job.get("auto_stage"):
+                self._raise_if_draft_pending("before_action_stage")
+                stage_params = {}
+                for key in (
+                    "allow_foreground_takeover",
+                    "respect_external_foreground",
+                ):
+                    if key in params:
+                        stage_params[key] = params[key]
+                stage_enter = self.execution_stage(stage_params)
+                job["stage"] = {"entered": stage_enter}
+                if not stage_enter.get("ok"):
+                    raise AgentRequestError(
+                        "automatic execution stage did not become ready",
+                        kind="stage_not_ready",
+                        details={"execution_stage": stage_enter},
+                        hint=(
+                            "Check the configured agent/target windows and make sure the "
+                            "target is visible before retrying the action."
+                        ),
+                    )
             self._raise_if_draft_pending("before_%s" % op)
             resolved_info = None
             if op in ("move", "click"):
@@ -3957,11 +5291,20 @@ class AgentDaemon:
                 text = str(params["text"])
                 if params.get("use_clipboard"):
                     action_draft_check()
-                    set_clipboard_text(text)
-                    interruptible_sleep(0.04, action_draft_check)
-                    BASE.press_combo("ctrl+v")
-                    action_draft_check()
-                    result = {"ok": True, "typed_chars": len(text), "input_method": "clipboard"}
+                    clipboard_transaction = replace_clipboard_text(text)
+                    clipboard_restore = None
+                    try:
+                        interruptible_sleep(0.04, action_draft_check)
+                        BASE.press_combo("ctrl+v")
+                        action_draft_check()
+                    finally:
+                        clipboard_restore = finish_clipboard_text(clipboard_transaction)
+                    result = {
+                        "ok": True,
+                        "typed_chars": len(text),
+                        "input_method": "clipboard",
+                        "clipboard_restore": clipboard_restore,
+                    }
                 else:
                     for character in text:
                         action_draft_check()
@@ -4024,13 +5367,14 @@ class AgentDaemon:
         finally:
             if input_started:
                 self.end_agent_input()
-            job["event"].set()
-            self.events.publish({"type": "job", "job_id": job["id"], "op": job["op"], "status": job["status"]})
             with self.jobs_lock:
                 self._prune_finished_jobs_locked()
 
     def _job_view(self, job, include_event=False):
-        view = {k: job[k] for k in ("id", "op", "params", "status", "created_ms", "started_ms", "finished_ms", "result", "error")}
+        view = {k: job[k] for k in (
+            "id", "op", "params", "status", "created_ms", "started_ms",
+            "finished_ms", "result", "error", "stage",
+        )}
         if include_event:
             view["event"] = job["event"]
         return view
@@ -4055,15 +5399,12 @@ class AgentDaemon:
         view["ok"] = job["status"] not in ("error", "interference")
         view["finished"] = finished
         error = view.get("error") or {}
-        if error.get("kind") == "draft_intervention":
-            draft = ((error.get("details") or {}).get("draft") or {})
-            self._acknowledge_draft_revision(draft.get("revision"))
         if not finished:
             view["timed_out"] = True
             view["hint"] = "The job is still running; call wait again with a longer timeout."
         return view
 
-    def action(self, params):
+    def action(self, params, _rpc_auto_stage=True):
         op = str(params.get("op", "")).strip()
         if not op:
             raise AgentRequestError(
@@ -4073,7 +5414,7 @@ class AgentDaemon:
                 hint="Use move, click, drag, scroll, key, or type.",
             )
         self.validate_action_params(op, params)
-        job = self._new_job(op, dict(params))
+        job = self._new_job(op, dict(params), auto_stage=bool(_rpc_auto_stage))
         wait = bool(params.get("wait", False))
         wait_ms = params.get("wait_ms")
         if wait or wait_ms is not None:
@@ -4084,6 +5425,7 @@ class AgentDaemon:
             "job_id": job["id"],
             "status": job["status"],
             "op": op,
+            "stage_managed": bool(job.get("auto_stage")),
         }
 
     def watch_start(self, params):
@@ -4257,10 +5599,63 @@ class AgentDaemon:
                 "max_ttl_s": MAX_WATCHER_TTL_S,
                 "auto_removed": watchers_auto_removed,
             },
-            "draft_monitor": self._draft_monitor_status(acknowledge=True),
+            "draft_monitor": self._draft_monitor_status(),
+            "workspace_follower": self.workspace_follower_status(),
             "context": context_state,
             "visual_world": self.visual_status()["visual_world"],
             "events_next": self.events.next_id,
+        }
+
+    def policy_status(self):
+        """Expose which formerly prompt-only rules are enforced by code."""
+        return {
+            "ok": True,
+            "version": VERSION,
+            "policy": {
+                "rpc_action_lifecycle": "automatic_execution_and_thinking_stage",
+                "action_batch_stage": "required; external stage:false is rejected",
+                "draft_acknowledgement": (
+                    "explicit acknowledge_draft revision only; status, events, "
+                    "wait_draft, and intervention responses never acknowledge"
+                ),
+                "clipboard_input": (
+                    "history/cloud exclusion requested; prior text restored only "
+                    "if no other process changed the clipboard"
+                ),
+                "wait_ready": (
+                    "a prior same-window same-ROI snapshot requires observed "
+                    "transition evidence before ready"
+                ),
+                "window_policy": (
+                    "prepare_window resolves and binds a target, preserves a valid "
+                    "half layout or fullscreen, chooses a half not covered by "
+                    "windows above the target for an invalid layout, and verifies "
+                    "the observed rectangle"
+                ),
+                "foreground_ownership": (
+                    "automatic stages and visible-click focus yield when a third-party "
+                    "foreground window is active unless explicit takeover is requested"
+                ),
+                "window_repair": (
+                    "automatic execution repairs a bound target moved to an invalid "
+                    "size/position while preserving valid left/right half and fullscreen; "
+                    "split placement allows at most a 1px boundary tolerance and requires "
+                    "at least 99.9% workspace coverage"
+                ),
+                "right_workspace_following": (
+                    "optional resident follower reads the topmost right-anchored "
+                    "application's own width and resizes only the agent to its left "
+                    "complement after a stable debounce; the right app is never resized. "
+                    "A foreground fullscreen app switches the agent to the configured "
+                    "bottom-left topmost no-activate small window and exiting fullscreen "
+                    "restores split"
+                ),
+                "desktop_scope": "primary DXGI output only",
+                "semantic_confirmation": (
+                    "expectations are mechanical; visual semantics still require "
+                    "an independent model readback"
+                ),
+            },
         }
 
     def handle(self, request):
@@ -4280,6 +5675,8 @@ class AgentDaemon:
             return {"ok": True, "version": VERSION, "pid": os.getpid()}
         if method == "status":
             return self.status()
+        if method == "policy_status":
+            return self.policy_status()
         if method == "snapshot":
             return self.snapshot(params)
         if method == "list_windows":
@@ -4316,12 +5713,27 @@ class AgentDaemon:
             return self.visual_clear(params)
         if method == "configure_draft_monitor":
             return self.configure_draft_monitor(params)
+        if method == "configure_workspace_follower":
+            return self.configure_workspace_follower(params)
+        if method == "workspace_follower_status":
+            return {
+                "ok": True,
+                "workspace_follower": self.workspace_follower_status(),
+            }
         if method == "draft_status":
             return self.draft_status(params)
+        if method == "acknowledge_draft":
+            return self.acknowledge_draft(params)
         if method == "wait_draft":
             return self.wait_draft(params)
         if method == "ui_tree":
             return self.ui_tree(params)
+        if method == "window_status":
+            return self.window_status(params)
+        if method == "prepare_window":
+            return self.prepare_window(params)
+        if method == "focus_window":
+            return self.focus_window(params)
         if method == "activate_window":
             return self.activate_window(params)
         if method == "arrange_window":
@@ -4333,7 +5745,7 @@ class AgentDaemon:
         if method == "thinking_stage":
             return self.thinking_stage(params)
         if method in ("action", "act"):
-            return self.action(params)
+            return self.action(params, _rpc_auto_stage=True)
         if method in ("wait", "wait_job"):
             return self.wait_job(str(params["job_id"]), float(params.get("timeout", 30.0)))
         if method == "watch_start":
@@ -4358,25 +5770,33 @@ class AgentDaemon:
                 )
             finally:
                 self._end_visual_background_keepalive()
-            draft_revisions = [
-                int(item.get("revision", 0))
-                for item in items
-                if item.get("type") == "draft" and item.get("revision") is not None
-            ]
-            if draft_revisions:
-                self._acknowledge_draft_revision(max(draft_revisions))
             return {"ok": True, "events": items, "cursor": cursor}
         if method == "sleep":
             seconds = max(0.0, float(params.get("seconds", 0.1)))
             interruptible_sleep(seconds, self._draft_check("sleep"))
             return {"ok": True, "slept_s": seconds}
         if method == "batch":
-            if "stage" not in params:
-                has_action = any(
-                    isinstance(step, dict) and step.get("method") in ("action", "act")
-                    for step in (params.get("steps") or [])
+            batch_action_steps = any(
+                isinstance(step, dict) and step.get("method") in ("action", "act")
+                for step in (params.get("steps") or [])
+            )
+            if (
+                "stage" in params
+                and not params.get("stage")
+                and batch_action_steps
+                and not self._in_staged_execution()
+            ):
+                raise AgentRequestError(
+                    "input action batches cannot disable stage orchestration",
+                    kind="stage_required_for_action_batch",
+                    details={"stage": params.get("stage")},
+                    hint=(
+                        "Remove stage:false or omit stage so the daemon can manage "
+                        "execution_stage and thinking_stage automatically."
+                    ),
                 )
-                if has_action:
+            if "stage" not in params:
+                if batch_action_steps:
                     params = dict(params)
                     params["stage"] = True
             preview_steps = params.get("steps")
@@ -4391,6 +5811,7 @@ class AgentDaemon:
                 stage_thinking = None
                 stage_error = None
                 stage_previous_state = None
+                stage_call_params = {}
                 try:
                     if isinstance(params.get("stage"), dict):
                         with self.stage_lock:
@@ -4402,16 +5823,44 @@ class AgentDaemon:
                                 bool(self.stage_cursor_at_agent),
                             )
                         self.configure_stage(params["stage"])
-                    stage_enter = self.execution_stage({})
+                    for key in (
+                        "allow_foreground_takeover",
+                        "respect_external_foreground",
+                    ):
+                        if key in params:
+                            stage_call_params[key] = params[key]
+                    stage_enter = self.execution_stage(stage_call_params)
+                    if not stage_enter.get("ok"):
+                        raise AgentRequestError(
+                            "execution stage did not become ready",
+                            kind="stage_not_ready",
+                            details={"execution_stage": stage_enter},
+                            hint=(
+                                "Resolve the stage_deferred_reason or inspect the "
+                                "reported window state before submitting input."
+                            ),
+                        )
                     inner_params = dict(params)
                     inner_params["stage"] = False
-                    response = self.handle({"method": "batch", "params": inner_params})
+                    previous_depth = int(
+                        getattr(self._execution_context, "staged_depth", 0)
+                    )
+                    self._execution_context.staged_depth = previous_depth + 1
+                    try:
+                        response = self.handle({
+                            "method": "batch",
+                            "params": inner_params,
+                        })
+                    finally:
+                        self._execution_context.staged_depth = previous_depth
                 except Exception as error:
                     response = {"ok": False, "error": serialize_error(error)}
                     stage_error = serialize_error(error)
                 finally:
                     try:
-                        stage_thinking = self.thinking_stage({})
+                        stage_thinking = self.thinking_stage(
+                            dict(stage_call_params)
+                        )
                     except Exception as error:
                         stage_error = serialize_error(error)
                     finally:
@@ -4564,7 +6013,6 @@ class AgentDaemon:
             }
             if draft_intervention is not None:
                 draft = ((draft_intervention.get("details") or {}).get("draft") or {})
-                self._acknowledge_draft_revision(draft.get("revision"))
                 response["error"] = draft_intervention
                 response["draft_intervention"] = draft
             return response
@@ -4585,6 +6033,8 @@ class AgentDaemon:
 
     def close(self):
         self._stop_visual_world()
+        with self.workspace_follower_lock:
+            self._stop_workspace_follower_locked()
         with self.draft_monitor_lock:
             self._stop_draft_monitor_locked()
         with self.watchers_lock:
@@ -4672,8 +6122,9 @@ class AgentRequestHandler(socketserver.StreamRequestHandler):
             else:
                 error_payload = serialize_error(error)
             if error_payload.get("kind") == "draft_intervention":
-                draft = ((error_payload.get("details") or {}).get("draft") or {})
-                daemon._acknowledge_draft_revision(draft.get("revision"))
+                error_payload["details"]["next_action"] = (
+                    "Call acknowledge_draft with this exact revision after incorporating the draft."
+                )
             response = {
                 "ok": False,
                 "request_id": request_id,

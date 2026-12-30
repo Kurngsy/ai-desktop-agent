@@ -1,7 +1,7 @@
 # AI Desktop Agent
 
 供其他 AI 直接执行的完整操作规范、RPC 模板、干扰分类和最佳参数见 [AI_USAGE.md](AI_USAGE.md)。
-版本变化和 `0.4.0` 的视觉记忆能力见 [CHANGELOG.md](CHANGELOG.md)。
+版本变化和 `0.5.0` 的代码强制策略见 [CHANGELOG.md](CHANGELOG.md)。
 
 一个面向 AI 调用、无人工界面的 Windows 桌面辅助应用。它把 DXGI 捕获、Win32 鼠标键盘、异步任务、区域指纹监视和验证集中在一个当前用户常驻进程中，AI 通过本地结构化 RPC 使用，不再管理多个 PTY、拼接 Base64 分块或猜测 `ok:true`。
 
@@ -44,7 +44,7 @@ $p | & F:\python38\python.exe -B agent.py snapshot --stdin
 
 所有响应都是单行 ASCII JSON（非 ASCII 字段用 `\uXXXX` 安全转义）；`--timeout` 控制 RPC 等待上限。客户端自身遇到无效 JSON、参数文件不可读或参数来源冲突时也返回结构化 JSON 错误和 `hint`，不再只输出 Python traceback。
 
-未发送草稿可由 daemon 常驻监控：`configure_draft_monitor` 配置目标聊天窗口与自适应轮询周期。活动请求、排队动作、活跃 watcher、`wait_draft` 调用方或未确认草稿存在时使用快速 `interval`（默认 `0.10` 秒）；完全空闲时退回 `idle_interval`（默认 `1.0` 秒），新活动会立即唤醒空闲采样。线程通过 UIA Property 30045 读取非密码编辑框，以递增值发布 `priority:1000` 的 `draft` 事件；`draft_status` 和 `wait_draft` 可读取当前值、轮询模式和当前周期或等待下一修订。配置写入 `runtime/draft_monitor.json`，重启自动恢复。新非空草稿尚未确认时，会实时中断正在进行的移动、拖拽、滚动、逐字输入、sleep、watcher 等待、`wait_ready` 和 batch 后续步骤，返回 `draft_intervention`、产生草稿时的 `checkpoint` 和停止位置；不再只在工具调用开始或结束时才发现草稿。
+ 未发送草稿可由 daemon 常驻监控：`configure_draft_monitor` 配置目标聊天窗口与自适应轮询周期。活动请求、排队动作、活跃 watcher、`wait_draft` 调用方或未确认草稿存在时使用快速 `interval`（默认 `0.10` 秒）；完全空闲时退回 `idle_interval`（默认 `1.0` 秒），新活动会立即唤醒空闲采样。线程通过 UIA Property 30045 读取非密码编辑框，以递增值发布 `priority:1000` 的 `draft` 事件；`draft_status` 和 `wait_draft` 可读取当前值、轮询模式和当前周期或等待下一修订。配置写入 `runtime/draft_monitor.json`，重启自动恢复。新非空草稿尚未确认时，会实时中断正在进行的移动、拖拽、滚动、逐字输入、sleep、watcher 等待、`wait_ready` 和 batch 后续步骤，返回 `draft_intervention`、产生草稿时的 `checkpoint` 和停止位置。读取状态、事件或干预响应不会自动确认；吸收草稿后须用观察到的精确修订号调用 `acknowledge_draft`。
 
 ## 核心接口
 
@@ -60,7 +60,7 @@ $p | & F:\python38\python.exe -B agent.py snapshot --stdin
 
 `snapshot` 默认把当前帧在内存中编码成 data URL 交给视觉模型，不写文件；默认 JPEG 只是传输格式，watcher 的数据路径完全不使用 JPEG。需要无损图像时传 `"format":"PNG"`；只读取指针、前台窗口和屏幕元数据时传 `"include_image":false`，此时不会抓取或编码图像。
 
-页面跳转、打开视频或滚动加载新内容后，加 `"wait_ready":true`。daemon 会在本地轮询并跳过黑屏、白屏、骨架屏和窗口内大块空播放器，只把筛选后的最终帧编码并返回；`snapshot.readiness.outcome` 为 `ready`、`stable_loading_candidate` 或 `timed_out`。默认 `wait_timeout=4.0`、`poll_interval=0.12`、`min_ready_frames=2`、`ready_quiet_ms=250`、`stable_loading_grace=1.25`。候选稳定画面必须连续保持 `ready_quiet_ms`；旧页面在真正转场开始前短暂稳定不会提前返回。
+ 页面跳转、打开视频或滚动加载新内容后，加 `"wait_ready":true`。daemon 会在本地轮询并跳过黑屏、白屏、骨架屏和窗口内大块空播放器，只把筛选后的最终帧编码并返回；`snapshot.readiness.outcome` 为 `ready`、`stable_loading_candidate`、`unchanged_candidate` 或 `timed_out`。默认 `wait_timeout=4.0`、`poll_interval=0.12`、`min_ready_frames=2`、`ready_quiet_ms=250`、`stable_loading_grace=1.25`。最近一次同窗口、同 ROI 的普通快照会作为内存基线；有基线时，必须先观察到加载态或相对基线发生实质变化，静止旧页面会返回 `unchanged_candidate` 而不是 `ready`。
 
 返回：
 
@@ -96,6 +96,8 @@ $p | & F:\python38\python.exe -B agent.py snapshot --stdin
 
 `action` 默认立即返回 `job_id`，长动作期间 AI 可以继续推理；需要同步结果时可在参数中传 `"wait":true` 或 `"wait_ms":5000`。
 
+RPC `action/act` 的每个任务自动运行 `execution_stage → 实际输入 → thinking_stage`。新任务首选 `prepare_window` 解析并绑定稳定 `hwnd`，它也会把目标/代理句柄写入 stage 配置；也可以继续手工 `configure_stage`。输入 batch 自动启用同一阶段编排，外部显式 `stage:false` 会被 `stage_required_for_action_batch` 拒绝。自动阶段遇到第三方前台窗口会返回 `deferred_reason:"external_foreground_active"`，不移动指针或抢焦点；目标首次即为全屏时保持全屏，目标之后被移到无效尺寸/位置时自动修复到配置的半屏。用户明确授权接管时，在单个 `action` 参数或 batch 顶层传 `allow_foreground_takeover:true`；该参数会同时传递到 execution 和 thinking 阶段。
+
 ```json
 {"op":"move","x":1200,"y":700,"duration":0.6}
 {"op":"click","x":1200,"y":700,"duration":0.25,"button":"left","count":1}
@@ -109,6 +111,8 @@ $p | & F:\python38\python.exe -B agent.py snapshot --stdin
 `scroll.duration` 现在表示整个滚轮动作的连续时长：daemon 把 `steps` 拆成逐格 120 单位的滚轮事件，并在时长内均匀发送。例如 `-10`、`0.4 s` 表示 10 个事件、约每 40 ms 一格。
 
 对 Chromium/Electron 的中文输入框，如果直接 Unicode `SendInput` 显示为 `??`，使用 `use_clipboard:true` 通过剪贴板加 `Ctrl+V` 输入。
+
+剪贴板输入采用事务：临时值请求排除 Windows 剪贴板历史/云同步，粘贴完成或被草稿中断后，在其他进程未改动剪贴板的情况下恢复原文本。原本只有图片或文件等非文本内容时，操作会在替换前以 `clipboard_non_text_content` 拒绝，避免静默丢失。
 
 `move`/`click`/`scroll`/`drag` 还支持相对窗口坐标，并在 job 真正执行前一刻解析，因此可抵抗窗口移动、缩放和切换。推荐传 `window_hwnd` 稳定绑定窗口；`window_title_contains` 仍受支持：
 
@@ -134,6 +138,18 @@ $p | & F:\python38\python.exe -B agent.py snapshot --stdin
 ```
 
 `arrange_window` 不发送鼠标输入、不抢焦点；如果应用最小宽度大于半屏，会按实际尺寸二次移动，保证右边缘不超出工作区。
+
+正常任务优先调用高层 `prepare_window`，它组合了窗口解析、唯一性检查、当前布局分类、前景/遮挡判断、无激活恢复与排布：
+
+```json
+{"window_hwnd":2689920,"agent_hwnd":111111,"preferred_layout":"right_half","focus":false}
+```
+
+- 已是有效左/右半屏或全屏时默认保持；居中、过小、越界或部分移出工作区时选择布局。
+- 目标上方的其他可见窗口会按半屏重叠率标记占用。只要绑定了代理窗口并要求两块铺满屏幕，左右两半都属于必需空间；任一半被外部窗口占用时返回 `deferred:true`，不会为了补满另一端去覆盖人的窗口。
+- 标题匹配到多个窗口时返回 `window_match_ambiguous`；先用 `list_windows` 取得 `window_hwnd`。
+- 结果包含 `chosen_layout`、`layout_before/layout_after`、`occupancy`、`obstacles`、`foreground_before`、`arrangement` 和可选 `focus`；绑定后可省略匹配器再次查询 `window_status`。
+- `focus_window` 默认只点击经过 `WindowFromPoint` 验证的标题栏安全点；第三方窗口占前台时让位。`activate_window` 仅作为显式强制切换的低层诊断入口。
 
 如果目标窗口不在前台但某个点击点实际可见，可对 `click` 使用 `focus_if_visible:true`。daemon 用 `WindowFromPoint + GetAncestor` 校验该点最上层根窗口确实是目标窗口，再发送普通点击让系统自然聚焦；若该点被其他窗口覆盖则返回 `ExternalInterferenceError(kind=target_obscured_at_point)`。它不会调用 `SetForegroundWindow`。
 
@@ -173,7 +189,19 @@ Job 结果包含最终 `position_after`、耗时和底层操作结果。`ok:true
 
 适合在任务开始时把一个已被移动、缩放或最大化的窗口放回右半屏，避免它在屏幕外或被布局遮挡。返回 `rect_before`、`rect_after`、工作区、`placement_effective`、`maximized_restore`、前后前台句柄、是否改变前台和最终窗口信息。只有实际矩形满足布局时 `ok` 才为 `true`。
 
-阶段编排中的 split 布局会在目标贴靠右边缘时读取目标实际左边界，把 ChatGPT 放到该边界左侧并占用全部剩余左侧空间。因此标准右半屏 `[1280,2560]` 对应 ChatGPT `[0,1280]`，而被应用最小宽度撑宽的 `[1210,2560]` 会自动对应 ChatGPT `[0,1210]`，不会产生侧方重叠。`execution_stage` 和 `thinking_stage` 都返回 `split_fit.observed_overlap_px` 与 `observed_no_overlap` 供实际核对。
+阶段编排中的 split 布局把两个窗口当作工作区的完整二分：右半屏目标 `[left,right]` 对应 ChatGPT 左补集 `[work.left,left]`；左半屏目标对应 ChatGPT 右补集 `[target.right,work.right]`。因此标准右半屏 `[1280,2560]` 对应 ChatGPT `[0,1280]`，被应用最小宽度撑宽的 `[1210,2560]` 对应 ChatGPT `[0,1210]`；目标在左半屏时 ChatGPT 放到右半屏，不再允许重叠。
+
+排布代理前会先解除其最大化/最小化状态，完成后最多重试两次。`execution_stage` 和 `thinking_stage` 的 `split_fit.observed_partition` 报告 `no_overlap`、`covered`、`coverage_ratio`、`horizontal_gap_px`、`overlap_px` 和 `uncovered_area_px`；只有横向最多 1px 边界容差且工作区覆盖率达到 99.9% 才算成功。只满足“不重叠”但有缝隙会返回失败。
+
+长期运行且右侧应用会切换时，可启用常驻 `WorkspaceFollower`：
+
+```json
+{"agent_title_contains":"ChatGPT","interval":0.25,"stable_polls":2,"right_edge_tolerance":40}
+```
+
+调用方法为 `configure_workspace_follower`，状态通过 `workspace_follower_status` 或总 `status.workspace_follower` 查看，配置持久化到 `runtime/workspace_follower.json`。跟随器按 Z 序选择最上方的右侧贴边应用，绝不调整该应用的宽度；只在候选及其矩形连续稳定 `stable_polls` 次后，把 ChatGPT 调整为目标左边界之前的完整补集。右侧应用从 1483px 切到 1280px 时 ChatGPT 会自动从 1077px 扩到 1280px；切回时再自动缩回。`execution_stage`/`thinking_stage` 开始前也会同步一次当前右侧目标，避免等待后台轮询。
+
+第三方应用进入真正的前台全屏时，跟随器进入 `mode:"fullscreen_small"`：严格只改 ChatGPT 为 stage 配置的小窗（默认 `610×750`、左下角）并以 `HWND_TOPMOST + SWP_NOACTIVATE` 显示，不抢全屏应用焦点。全屏退出或关闭后自动清除 topmost 并恢复 split。若用户主动点击小窗使 ChatGPT 获得焦点，跟随器不会反复抢回焦点，也不会因此错误退出全屏跟随。
 
 窗口查找失败不再只返回一段字符串。响应中的 `error` 为 `WindowNotFoundError`，包含 `kind:"window_not_found"`、`details.visible_windows`（最多 20 个可见窗口的 `hwnd/title/pid/rect/foreground`）和 `hint`。AI 可据此直接改传新的 `window_hwnd`。
 
@@ -263,6 +291,7 @@ Watcher 改变窗口相对 ROI 布局时，仍通过 `watch_stop` 后新建 watc
 - 这是 AI-first 的无界面核心应用；没有人工托盘 UI、内置 OCR 或浏览器 DOM。`ui_tree` 提供可选的 Windows UIA 语义投影，但自绘画布仍由模型读取快照完成语义判断。
 - 单 daemon 独占相机；多个 watcher 和快照串行共享相机锁。适合少量 ROI watcher，不适合几十个高频流。
 - 本机回环 TCP 并带随机令牌，但未实现 Windows ACL、签名安装包或自动更新。
+- 抓屏和自动排布仍以主 DXGI 显示器为边界；多显示器、不同 DPI、RDP 与 UAC/安全桌面不是当前保证范围。`policy_status` 会返回代码强制规则和这些语义/平台边界。
 - 不保存截图文件。只有 `runtime/token.txt`、`runtime/daemon.pid` 和草稿监控配置等运行状态文件。截图仍会在内存中用于响应、近期上下文对照（最多 40 条）以及外部干扰错误；这些数据随 daemon 重启清空。
 
 ## 长期常驻保护

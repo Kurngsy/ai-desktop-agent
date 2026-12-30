@@ -22,7 +22,7 @@ PID_FILE = RUNTIME_DIR / "daemon.pid"
 PYTHON = Path(r"F:\python38\python.exe")
 PYTHONW = Path(r"F:\python38\pythonw.exe")
 DEFAULT_PORT = 17832
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 
 
 class ClientInputError(ValueError):
@@ -255,7 +255,10 @@ def main():
         print("parameter sources: --stdin | --params-file PATH | --params-base64 B64 | AGENT_PARAMS")
         print("PowerShell Unicode: agent.ps1 -Method <method> -ParamsObject @{...} | -ParamsJson '<json>'")
         print("methods: ping, status, snapshot, ui_tree, action, wait, configure_draft_monitor,")
-        print("         draft_status, wait_draft, watch_start, watch_reference,")
+        print("         draft_status, acknowledge_draft, wait_draft, policy_status,")
+        print("         window_status, prepare_window, focus_window,")
+        print("         configure_workspace_follower, workspace_follower_status,")
+        print("         watch_start, watch_reference,")
         print("         watch_verify, watch_status, watch_stop, wait_watch, events, list_windows,")
         print("         activate_window, arrange_window, configure_stage, execution_stage,")
         print("         thinking_stage, batch, sleep, shutdown")

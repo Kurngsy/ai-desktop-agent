@@ -87,13 +87,46 @@ class FingerprintOptimizationTests(unittest.TestCase):
                     "min_ready_frames": 2,
                     "ready_quiet_ms": 300.0,
                     "stable_loading_grace": None,
+                    "require_transition": True,
                 },
+                reference_sample=agent_daemon._readiness_sample(busy),
             )
         self.assertTrue(readiness["ready"])
         self.assertEqual(readiness["outcome"], "ready")
         self.assertEqual(readiness["skipped_loading_frames"], 3)
         self.assertGreaterEqual(readiness["attempts"], 20)
         self.assertGreaterEqual(readiness["ready_streak_elapsed_ms"], 290.0)
+        self.assertTrue(readiness["reference_available"])
+        self.assertTrue(readiness["transition_observed"])
+
+    def test_wait_ready_rejects_unchanged_previous_page_as_transition(self):
+        rng = np.random.default_rng(31)
+        unchanged = rng.integers(0, 255, size=(60, 100, 3), dtype=np.uint8)
+        daemon = object.__new__(agent_daemon.AgentDaemon)
+        daemon.camera = object()
+        daemon.camera_lock = mock.MagicMock()
+        with mock.patch.object(
+            daemon, "_copy_capture_region_locked", return_value=unchanged.copy()
+        ):
+            _, readiness = daemon._capture_ready_frame(
+                [0, 0, 100, 60],
+                1.0,
+                {
+                    "wait_timeout": 0.16,
+                    "poll_interval": 0.02,
+                    "min_ready_frames": 2,
+                    "ready_quiet_ms": 40.0,
+                    "stable_loading_grace": None,
+                    "require_transition": True,
+                },
+                reference_sample=agent_daemon._readiness_sample(unchanged),
+            )
+        self.assertFalse(readiness["ready"])
+        self.assertEqual(readiness["outcome"], "unchanged_candidate")
+        self.assertTrue(readiness["ready_candidate"])
+        self.assertTrue(readiness["require_transition"])
+        self.assertFalse(readiness["transition_observed"])
+        self.assertTrue(readiness["timed_out"])
 
     def test_ready_quiet_window_is_validated(self):
         daemon = object.__new__(agent_daemon.AgentDaemon)
@@ -386,13 +419,14 @@ class DaemonOptimizationTests(unittest.TestCase):
         )
         self.assertEqual(narrow_target_rect, [0, 0, 1560, 1380])
 
-    def test_split_agent_rect_keeps_left_half_overlap_behavior(self):
+    def test_split_agent_rect_uses_right_complement_for_left_target(self):
         rect, fit = agent_daemon.compute_split_agent_rect(
             [0, 0, 2560, 1380], [0, 0, 1280, 1380]
         )
-        self.assertEqual(rect, [0, 0, 1280, 1380])
-        self.assertFalse(fit["adaptive"])
-        self.assertEqual(fit["reason"], "target_not_right_anchored")
+        self.assertEqual(rect, [1280, 0, 2560, 1380])
+        self.assertTrue(fit["adaptive"])
+        self.assertEqual(fit["target_side"], "left")
+        self.assertEqual(fit["strategy"], "left_target_right_complement")
 
     def test_place_agent_uses_target_actual_left_edge_in_split_mode(self):
         self.daemon._work_area_bounds = lambda: [0, 0, 2560, 1380]
@@ -421,9 +455,10 @@ class DaemonOptimizationTests(unittest.TestCase):
             [0, 0, 2560, 1380], [1280, 0, 2560, 1380]
         )
         live_target = {"hwnd": 22, "rect": [1210, 0, 2560, 1380]}
-        live_agent = {"hwnd": 11, "rect": [0, 0, 1280, 1380]}
+        stale_agent = {"hwnd": 11, "rect": [0, 0, 1280, 1380]}
+        repaired_agent = {"hwnd": 11, "rect": [0, 0, 1210, 1380]}
         with mock.patch.object(agent_daemon.BASE, "describe_window", side_effect=[
-                live_target, live_agent, live_target
+                live_target, stale_agent, repaired_agent, live_target
             ]), mock.patch.object(agent_daemon.BASE.user32, "SetWindowPos", return_value=1) as set_window_pos, \
                 mock.patch.object(agent_daemon.time, "sleep"):
             placed, planned, fit, target_after = self.daemon._reconcile_split_placement(
@@ -432,6 +467,10 @@ class DaemonOptimizationTests(unittest.TestCase):
         self.assertTrue(placed)
         self.assertEqual(planned, [0, 0, 1210, 1380])
         self.assertTrue(fit["adaptive"])
+        self.assertTrue(fit["observed_partition"]["ok"])
+        self.assertEqual(fit["observed_coverage_ratio"], 1.0)
+        self.assertTrue(fit["observed_no_overlap"])
+        self.assertTrue(fit["observed_full_coverage"])
         self.assertEqual(target_after["rect"], [1210, 0, 2560, 1380])
         set_window_pos.assert_called_once_with(11, 22, 0, 0, 1210, 1380, 0x0010 | 0x0040)
 
@@ -481,6 +520,66 @@ class DaemonOptimizationTests(unittest.TestCase):
         self.assertEqual(readiness["skipped_loading_frames"], 2)
         self.assertEqual(len(encoded_frames), 1)
         np.testing.assert_array_equal(encoded_frames[0], busy)
+
+    def test_snapshot_memory_requires_a_real_transition_for_window_roi(self):
+        rng = np.random.default_rng(41)
+        old_page = rng.integers(0, 255, size=(60, 100, 3), dtype=np.uint8)
+        new_page = rng.integers(0, 255, size=(60, 100, 3), dtype=np.uint8)
+        captures = [old_page, new_page, new_page.copy()]
+        capture_index = [0]
+
+        def capture(_region, _timeout=None, **kwargs):
+            index = min(capture_index[0], len(captures) - 1)
+            capture_index[0] += 1
+            return captures[index].copy()
+
+        def encode(_frame, **_kwargs):
+            return {
+                "image": "data:image/jpeg;base64,AA==",
+                "source_width": 100,
+                "source_height": 60,
+                "image_width": 100,
+                "image_height": 60,
+            }
+
+        window = {"hwnd": 22, "title": "目标", "rect": [0, 0, 100, 60]}
+        self.daemon.camera = object()
+        with mock.patch.object(
+            self.daemon, "_copy_capture_region_locked", side_effect=capture
+        ), mock.patch.object(
+            self.daemon, "find_window_info", return_value=window
+        ), mock.patch.object(
+            agent_daemon.BASE.user32,
+            "GetSystemMetrics",
+            side_effect=lambda index: 1920 if int(index) == 0 else 1080,
+        ), mock.patch.object(
+            agent_daemon.BASE, "encode_frame", side_effect=encode
+        ), mock.patch.object(
+            agent_daemon.BASE, "cursor_position", return_value=(20, 30)
+        ), mock.patch.object(
+            agent_daemon.BASE, "describe_window", return_value={"hwnd": 0}
+        ), mock.patch.object(
+            agent_daemon.BASE,
+            "screen_info",
+            return_value={"primary_screen": {"width": 1920, "height": 1080}},
+        ):
+            first = self.daemon.snapshot({"window_hwnd": 22, "max_width": 100})
+            second = self.daemon.snapshot({
+                "window_hwnd": 22,
+                "max_width": 100,
+                "wait_ready": True,
+                "wait_timeout": 0.5,
+                "poll_interval": 0.02,
+                "min_ready_frames": 2,
+                "ready_quiet_ms": 40.0,
+                "stable_loading_grace": None,
+            })
+        self.assertTrue(first["ok"])
+        readiness = second["snapshot"]["readiness"]
+        self.assertTrue(readiness["ready"])
+        self.assertTrue(readiness["reference_available"])
+        self.assertTrue(readiness["require_transition"])
+        self.assertTrue(readiness["transition_observed"])
 
     def test_wait_ready_returns_explicit_stable_loading_candidate_early(self):
         black = np.zeros((60, 100, 3), dtype=np.uint8)

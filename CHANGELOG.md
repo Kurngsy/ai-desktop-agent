@@ -1,5 +1,76 @@
 # Changelog
 
+## 0.5.0 - 2026-12-30
+
+- RPC `action`/`act` calls now receive a per-job automatic
+  `execution_stage -> input -> thinking_stage` lifecycle. A failed/not-ready
+  execution stage suppresses the input. Input batches with explicit
+  `stage:false` are rejected instead of relying on prompt compliance.
+- Draft acknowledgement is now explicit. `status`, `draft_status`, `events`,
+  `wait_draft`, batch interventions and job errors no longer acknowledge a
+  revision before the caller sees it. Use `acknowledge_draft` with the exact
+  observed `revision`.
+- Clipboard text input is transactional. Temporary values request exclusion
+  from Windows clipboard history/cloud upload, prior text is restored when the
+  clipboard sequence is unchanged, and non-text-only clipboard content causes a
+  structured refusal instead of silent data loss.
+- Window snapshots retain a bounded in-memory sample per window/ROI. A later
+  `snapshot` with `wait_ready:true` requires observed transition evidence
+  against that baseline and returns `unchanged_candidate` rather than accepting
+  an unchanged pre-navigation page as `ready`.
+- Added read-only RPC `policy_status` to expose which rules are enforced by
+  code and which semantic/platform limits remain.
+- Added high-level window orchestration RPCs `prepare_window`, `window_status`
+  and `focus_window`. A prepared target is bound by stable HWND, ambiguous
+  title matches are rejected, visible windows above the target are treated as
+  half-screen obstacles, valid left/right half layouts and fullscreen are
+  preserved, and the observed rectangle is verified before success.
+- Stage configuration can now bind `agent_hwnd` and `target_hwnd` instead of
+  relying only on mutable titles. Automatic execution stage yields when a
+  third-party foreground window is active, respects a fullscreen target on the
+  first attempt, and repairs a bound target moved back to an invalid size or
+  position while preserving valid left/right half and fullscreen choices.
+- Thinking stage and visible-caption focus yield to external foreground
+  activity without moving the pointer or stealing focus. High-level window
+  policy can restore a minimized window with no-activate show semantics before
+  arranging it.
+- Split layout is now a measured two-window partition rather than an
+  overlap-only check. `prepare_window` places both target and agent immediately;
+  right-half targets use the left complement and left-half targets use the
+  right complement. The agent is restored from maximized/minimized state before
+  placement and up to two corrective placements are attempted.
+- `split_fit.observed_partition` reports overlap area, workspace coverage,
+  horizontal gap and uncovered area. A layout passes only with at most 1px
+  boundary tolerance and at least 99.9% workspace coverage. The observed 122px
+  ChatGPT/Bilibili gap now fails instead of passing merely because horizontal
+  overlap was zero.
+- Added persistent `WorkspaceFollower` RPCs `configure_workspace_follower` and
+  `workspace_follower_status`. The resident thread selects the topmost
+  right-anchored application, reads its actual width, and resizes only the
+  ChatGPT window to the full left complement after a stable debounce. It never
+  resizes the selected right application.
+- Application changes and right-edge width changes now drive different agent
+  widths automatically: the live test moved Bilibili 1483px -> ChatGPT 1077px,
+  switched to EDA 1280px -> ChatGPT 1280px, then switched back and restored
+  ChatGPT to 1077px, each with 100% coverage and no gap or overlap. Stage
+  entry also synchronizes the current right target before acting.
+- The follower now also handles a foreground fullscreen application. It shrinks
+  ChatGPT/Codex to the configured bottom-left stage panel with
+  `HWND_TOPMOST + SWP_NOACTIVATE`, records whether placement changed the
+  foreground, retains fullscreen mode if the user later focuses the small
+  panel, and clears topmost/restores split after the fullscreen target exits.
+- Replaced the long 0.5.0 usage manual with a concise contract covering the
+  complete two-window partition, persistent workspace follower, fullscreen
+  small-window mode, explicit draft acknowledgement, transactional clipboard,
+  streamed verification and Visual Memory V2; the active `desktop-control`
+  skill now uses the same frontmatter-preserving document.
+- Added the Codex Prism-managed desktop-control integration. The Prism toolbar
+  switch persists its state, starts/stops this agent, enables/disables the
+  ChatGPT workspace follower, and owns a removable `~/.codex/AGENTS.md` block
+  that tells Codex to use the internal desktop tools proactively without the
+  user naming them. Disabling the switch or Prism removes the instruction and
+  stops the managed runtime.
+
 ## 0.4.0 - 2026-12-30
 
 - Added a resident, memory-only `VisualWorld` that measures colours, brightness,

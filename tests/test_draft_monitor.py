@@ -200,8 +200,7 @@ class DraftInterruptTests(unittest.TestCase):
 
             daemon._pending_draft = lambda: state["draft"]
             with mock.patch.object(agent_daemon.BASE, "cursor_position", return_value=(0, 0)), \
-                    mock.patch.object(agent_daemon.BASE.user32, "SetCursorPos", side_effect=set_pos) as set_pos_mock, \
-                    mock.patch.object(daemon, "_acknowledge_draft_revision") as acknowledge:
+                    mock.patch.object(agent_daemon.BASE.user32, "SetCursorPos", side_effect=set_pos) as set_pos_mock:
                 result = daemon.action({
                     "op": "move",
                     "x": 500,
@@ -210,13 +209,12 @@ class DraftInterruptTests(unittest.TestCase):
                     "settle_ms": 80,
                     "wait": True,
                     "wait_ms": 2000,
-                })
+                }, _rpc_auto_stage=False)
             self.assertFalse(result["ok"])
             self.assertEqual(result["status"], "error")
             self.assertEqual(result["error"]["kind"], "draft_intervention")
             self.assertEqual(result["error"]["details"]["draft"]["value"], "停止操作")
             self.assertEqual(set_pos_mock.call_count, 1)
-            acknowledge.assert_called_once_with(12)
             daemon.close()
 
     def test_batch_sleep_aborts_immediately_on_new_draft(self):
@@ -230,17 +228,16 @@ class DraftInterruptTests(unittest.TestCase):
             }
             started = time.monotonic()
             daemon._pending_draft = lambda: draft if time.monotonic() - started >= 0.03 else None
-            with mock.patch.object(daemon, "_acknowledge_draft_revision") as acknowledge:
-                response = daemon.handle({
-                    "method": "batch",
-                    "params": {
-                        "stage": False,
-                        "steps": [
-                            {"method": "sleep", "params": {"seconds": 0.5}},
-                            {"method": "sleep", "params": {"seconds": 0.5}},
-                        ],
-                    },
-                })
+            response = daemon.handle({
+                "method": "batch",
+                "params": {
+                    "stage": False,
+                    "steps": [
+                        {"method": "sleep", "params": {"seconds": 0.5}},
+                        {"method": "sleep", "params": {"seconds": 0.5}},
+                    ],
+                },
+            })
             self.assertFalse(response["ok"])
             self.assertTrue(response["aborted"])
             self.assertLess(response["elapsed_ms"], 300.0)
@@ -249,7 +246,62 @@ class DraftInterruptTests(unittest.TestCase):
                 response["draft_intervention"]["value"],
                 "停止操作",
             )
-            acknowledge.assert_called_once_with(14)
+            daemon.close()
+
+    def test_draft_acknowledgement_is_explicit_and_revision_scoped(self):
+        class StubMonitor:
+            def __init__(self):
+                self.revision = 7
+                self.acknowledged_revision = 0
+
+            def status(self):
+                return {
+                    "enabled": True,
+                    "revision": self.revision,
+                    "acknowledged_revision": self.acknowledged_revision,
+                    "pending_intervention": True,
+                    "current": {"revision": self.revision, "value": "新草稿"},
+                }
+
+            def acknowledge_current(self, revision=None):
+                target = self.revision if revision is None else min(
+                    self.revision, int(revision)
+                )
+                self.acknowledged_revision = max(
+                    self.acknowledged_revision, target
+                )
+                return self.acknowledged_revision
+
+            def stop(self):
+                return None
+
+        with tempfile.TemporaryDirectory() as runtime:
+            daemon = agent_daemon.AgentDaemon("127.0.0.1", 0, runtime)
+            monitor = StubMonitor()
+            daemon.draft_monitor = monitor
+            daemon.draft_monitor_config = {"enabled": True}
+
+            read_only = daemon.draft_status({})
+            self.assertEqual(read_only["draft_monitor"]["revision"], 7)
+            self.assertEqual(monitor.acknowledged_revision, 0)
+
+            old = daemon.handle({
+                "method": "acknowledge_draft",
+                "params": {"revision": 5},
+            })
+            self.assertEqual(old["acknowledged_revision"], 5)
+
+            monitor.revision = 8
+            current = daemon.handle({
+                "method": "acknowledge_draft",
+                "params": {"revision": 7},
+            })
+            self.assertEqual(current["acknowledged_revision"], 7)
+            self.assertEqual(current["current_revision"], 8)
+
+            with self.assertRaises(agent_daemon.AgentRequestError) as caught:
+                daemon.acknowledge_draft({"revision": 99})
+            self.assertEqual(caught.exception.kind, "invalid_draft_revision")
             daemon.close()
 
 
