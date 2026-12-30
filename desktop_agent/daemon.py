@@ -30,6 +30,11 @@ if str(SKILL_SCRIPTS) not in sys.path:
 
 import desktop_control as BASE  # noqa: E402
 
+try:
+    from desktop_agent.visual_world import VisualWorld
+except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
+    from visual_world import VisualWorld
+
 # Explicit prototypes are required on 64-bit Python for pseudo-handles such as
 # HWND_TOPMOST (-1) and HWND_NOTOPMOST (-2). Without argtypes ctypes truncates
 # them and SetWindowPos fails with ERROR_INVALID_WINDOW_HANDLE.
@@ -83,6 +88,19 @@ DRAFT_ACTIVITY_EXEMPT_METHODS = frozenset((
     "status",
     "draft_status",
     "get_context",
+    "visual_start",
+    "visual_stop",
+    "visual_status",
+    "visual_brief",
+    "visual_inspect",
+    "visual_diff",
+    "visual_annotate",
+    "visual_unannotate",
+    "visual_watch_when",
+    "visual_watch_status",
+    "visual_watch_stop",
+    "visual_wait",
+    "visual_clear",
     "configure_context",
     "configure_draft_monitor",
     "configure_stage",
@@ -1914,6 +1932,9 @@ class AgentDaemon:
         self.draft_monitor_config = {}
         self.draft_monitor_path = self.runtime_dir / "draft_monitor.json"
         self.draft_monitor_restore_error = None
+        self.visual_lock = threading.RLock()
+        self.visual_world = None
+        self.visual_config = {}
         self._restore_draft_monitor()
 
     def _persist_draft_monitor_config(self):
@@ -2274,6 +2295,263 @@ class AgentDaemon:
         if record is None:
             return {"ok": False, "error": "context not found", "id": context_id}
         return {"ok": True, "context": self._public_context(record)}
+
+    def _create_visual_world(self, config):
+        world_config = {}
+        for key in (
+            "interval_s", "analysis_width", "stable_ms", "history",
+            "max_regions", "max_watchers",
+        ):
+            if key in config:
+                world_config[key] = config[key]
+        world = VisualWorld(
+            capture=lambda: self._capture_visual_frame(config),
+            publish=self.events.publish,
+        )
+        world.configure(world_config)
+        return world
+
+    def _capture_visual_frame(self, config):
+        screen_width = max(1, int(BASE.user32.GetSystemMetrics(0)))
+        screen_height = max(1, int(BASE.user32.GetSystemMetrics(1)))
+        target = None
+        if config.get("region") is not None:
+            requested = list(config["region"])
+        else:
+            target = self.find_window_info(
+                config.get("window_title_contains"),
+                window_hwnd=config.get("window_hwnd"),
+                exact_title=config.get("exact_title"),
+                pid=config.get("pid"),
+            )
+            left, top, right, bottom = [int(value) for value in target["rect"]]
+            requested = [left, top, right - left, bottom - top]
+        x, y, width, height = [int(value) for value in requested]
+        x1, y1 = max(0, x), max(0, y)
+        x2, y2 = min(screen_width, x + width), min(screen_height, y + height)
+        if width <= 0 or height <= 0 or x2 <= x1 or y2 <= y1:
+            raise ValueError("visual region has no visible intersection with the primary screen")
+        visible_region = [x1, y1, x2 - x1, y2 - y1]
+        with self.camera_lock:
+            frame = self._copy_capture_region_locked(visible_region, timeout=2.5)
+        foreground_hwnd = int(BASE.user32.GetForegroundWindow() or 0)
+        foreground = BASE.describe_window(foreground_hwnd) if foreground_hwnd else None
+        centre_x = x1 + (x2 - x1) / 2.0
+        centre_y = y1 + (y2 - y1) / 2.0
+        try:
+            topmost_hwnd = int(root_window_at(centre_x, centre_y) or 0)
+        except Exception:
+            topmost_hwnd = 0
+        if target is not None:
+            target_hwnd = int(target.get("hwnd", 0) or 0)
+            target_foreground = bool(foreground_hwnd and foreground_hwnd == target_hwnd)
+            topmost_at_centre = bool(topmost_hwnd and topmost_hwnd == target_hwnd)
+        else:
+            target_hwnd = 0
+            target_foreground = bool(foreground_hwnd)
+            topmost_at_centre = bool(topmost_hwnd and topmost_hwnd == foreground_hwnd)
+        meta = {
+            "offset": [x1, y1],
+            "foreground": foreground,
+            "target": target,
+            "target_foreground": target_foreground,
+            "target_topmost_at_center": topmost_at_centre,
+        }
+        return frame, meta
+
+    def _stop_visual_world(self):
+        with self.visual_lock:
+            world = self.visual_world
+            self.visual_world = None
+            self.visual_config = {}
+        if world is not None:
+            return world.stop()
+        return None
+
+    def visual_start(self, params):
+        region = params.get("region")
+        matcher_keys = ("window_hwnd", "window_title_contains", "exact_title", "pid")
+        if region is None and not any(params.get(key) is not None for key in matcher_keys):
+            raise AgentRequestError(
+                "visual_start requires region or a window matcher",
+                kind="visual_target_required",
+                hint="Provide region:[x,y,w,h] or window_hwnd/window_title_contains.",
+            )
+        config = {}
+        if region is not None:
+            parsed = parse_region(region)
+            if parsed[2] <= 0 or parsed[3] <= 0:
+                raise ValueError("visual region width and height must be positive")
+            config["region"] = parsed
+        else:
+            if params.get("window_hwnd") is not None:
+                config["window_hwnd"] = int(params["window_hwnd"])
+            if params.get("window_title_contains"):
+                config["window_title_contains"] = str(params["window_title_contains"])
+            if params.get("exact_title"):
+                config["exact_title"] = str(params["exact_title"])
+            if params.get("pid") is not None:
+                config["pid"] = int(params["pid"])
+            initial = self.find_window_info(
+                config.get("window_title_contains"),
+                window_hwnd=config.get("window_hwnd"),
+                exact_title=config.get("exact_title"),
+                pid=config.get("pid"),
+            )
+            # Bind the selected top-level handle once; later title changes do
+            # not make an established visual world drift to another window.
+            config["window_hwnd"] = int(initial["hwnd"])
+            config.pop("window_title_contains", None)
+            config.pop("exact_title", None)
+            config.pop("pid", None)
+            config["target_initial"] = initial
+        for key in (
+            "interval_s", "analysis_width", "stable_ms", "history",
+            "max_regions", "max_watchers",
+        ):
+            if key in params:
+                config[key] = params[key]
+        previous = self._stop_visual_world()
+        world = self._create_visual_world(config)
+        with self.visual_lock:
+            self.visual_config = dict(config)
+            self.visual_world = world
+        status = world.start()
+        return {"ok": True, "visual_world": status, "config": self._public_visual_config(config)}
+
+    @staticmethod
+    def _public_visual_config(config):
+        public = {key: value for key, value in config.items() if key != "target_initial"}
+        return public
+
+    def _require_visual_world(self):
+        with self.visual_lock:
+            world = self.visual_world
+        if world is None:
+            raise AgentRequestError(
+                "visual world is not configured",
+                kind="visual_world_unavailable",
+                hint="Call visual_start with a window or region first.",
+            )
+        return world
+
+    def visual_stop(self, params=None):
+        stopped = self._stop_visual_world()
+        if stopped is None:
+            stopped = {
+                "configured": False,
+                "running": False,
+                "memory_only": True,
+            }
+        return {"ok": True, "visual_world": stopped}
+
+    def visual_status(self, params=None):
+        with self.visual_lock:
+            world = self.visual_world
+            config = self._public_visual_config(self.visual_config)
+        if world is None:
+            return {
+                "ok": True,
+                "configured": False,
+                "visual_world": {"configured": False, "running": False, "memory_only": True},
+                "config": {},
+            }
+        return {"ok": True, "configured": True, "visual_world": world.status(), "config": config}
+
+    def visual_brief(self, params):
+        result = self._require_visual_world().brief(
+            max_regions=params.get("max_regions"),
+            max_changes=int(params.get("max_changes", 8)),
+            include_annotations=bool(params.get("include_annotations", True)),
+        )
+        return {"ok": True, **result}
+
+    def visual_inspect(self, params):
+        result = self._require_visual_world().inspect(
+            region_id=params.get("region_id"),
+            bbox=params.get("bbox"),
+            max_width=int(params.get("max_width", 960)),
+            quality=int(params.get("quality", 72)),
+            image_format=str(params.get("format", "JPEG")).upper(),
+            include_image=bool(params.get("include_image", True)),
+        )
+        return {"ok": True, **result}
+
+    def visual_diff(self, params):
+        if "since_rev" not in params:
+            raise AgentRequestError(
+                "visual_diff requires since_rev",
+                kind="missing_parameter",
+                details={"parameter": "since_rev"},
+            )
+        result = self._require_visual_world().diff(
+            since_rev=int(params["since_rev"]),
+            include_images=bool(params.get("include_images", False)),
+            max_changes=int(params.get("max_changes", 8)),
+        )
+        return {"ok": True, **result}
+
+    def visual_annotate(self, params):
+        annotation = self._require_visual_world().annotate(
+            label=params.get("label"),
+            region_id=params.get("region_id"),
+            bbox=params.get("bbox"),
+            note=params.get("note", ""),
+        )
+        return {"ok": True, "annotation": annotation}
+
+    def visual_unannotate(self, params):
+        if not params.get("region_id"):
+            raise ValueError("visual_unannotate requires region_id")
+        result = self._require_visual_world().unannotate(str(params["region_id"]))
+        return {"ok": True, **result}
+
+    def visual_watch_when(self, params):
+        expression = params.get("expr", params.get("condition"))
+        if expression is None:
+            raise ValueError("visual_watch_when requires expr")
+        watch = self._require_visual_world().watch_when(
+            expression=expression,
+            name=params.get("name"),
+            once=params.get("once", True),
+            timeout_s=params.get("timeout_s", params.get("timeout")),
+            fire_if_satisfied=params.get("fire_if_satisfied", True),
+        )
+        return {"ok": True, **watch}
+
+    def visual_watch_status(self, params):
+        result = self._require_visual_world().watch_status(params.get("watch_id"))
+        if params.get("watch_id") is not None:
+            return {"ok": True, "watch": result}
+        return {"ok": True, "watches": result}
+
+    def visual_watch_stop(self, params):
+        watch_id = params.get("watch_id")
+        if not watch_id:
+            raise ValueError("visual_watch_stop requires watch_id")
+        return {"ok": True, "watch": self._require_visual_world().watch_stop(str(watch_id))}
+
+    def visual_wait(self, params):
+        expression = params.get("expr", params.get("condition"))
+        if expression is None:
+            raise ValueError("visual_wait requires expr")
+        result = self._require_visual_world().wait_condition(
+            expression,
+            timeout_s=float(params.get("timeout_s", params.get("timeout", 10.0))),
+        )
+        return {"ok": True, **result}
+
+    def visual_clear(self, params):
+        world = self._require_visual_world()
+        restart = bool(params.get("restart", True))
+        if not restart:
+            world.stop()
+        result = world.clear(restart=restart)
+        if not restart:
+            with self.visual_lock:
+                self.visual_world = None
+                self.visual_config = {}
+        return {"ok": True, "visual_world": result}
 
     def _context_capture_enabled(self, params):
         if params.get("context_capture") is False:
@@ -3953,6 +4231,7 @@ class AgentDaemon:
             },
             "draft_monitor": self._draft_monitor_status(acknowledge=True),
             "context": context_state,
+            "visual_world": self.visual_status()["visual_world"],
             "events_next": self.events.next_id,
         }
 
@@ -3981,6 +4260,32 @@ class AgentDaemon:
             return self.configure_context(params)
         if method == "get_context":
             return self.get_context(params)
+        if method == "visual_start":
+            return self.visual_start(params)
+        if method == "visual_stop":
+            return self.visual_stop(params)
+        if method == "visual_status":
+            return self.visual_status(params)
+        if method == "visual_brief":
+            return self.visual_brief(params)
+        if method == "visual_inspect":
+            return self.visual_inspect(params)
+        if method == "visual_diff":
+            return self.visual_diff(params)
+        if method == "visual_annotate":
+            return self.visual_annotate(params)
+        if method == "visual_unannotate":
+            return self.visual_unannotate(params)
+        if method == "visual_watch_when":
+            return self.visual_watch_when(params)
+        if method == "visual_watch_status":
+            return self.visual_watch_status(params)
+        if method == "visual_watch_stop":
+            return self.visual_watch_stop(params)
+        if method == "visual_wait":
+            return self.visual_wait(params)
+        if method == "visual_clear":
+            return self.visual_clear(params)
         if method == "configure_draft_monitor":
             return self.configure_draft_monitor(params)
         if method == "draft_status":
@@ -4247,6 +4552,7 @@ class AgentDaemon:
             self.server.shutdown()
 
     def close(self):
+        self._stop_visual_world()
         with self.draft_monitor_lock:
             self._stop_draft_monitor_locked()
         with self.watchers_lock:
