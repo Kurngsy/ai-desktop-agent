@@ -15,6 +15,9 @@ htmlcov/
 venv/
 *.log
 
+# Execution-plan scratch ledgers and review artifacts
+/.superpowers/
+
 # Editor and operating-system metadata
 .idea/
 .vscode/
