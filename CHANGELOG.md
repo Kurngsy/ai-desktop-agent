@@ -59,17 +59,22 @@
   `HWND_TOPMOST + SWP_NOACTIVATE`, records whether placement changed the
   foreground, retains fullscreen mode if the user later focuses the small
   panel, and clears topmost/restores split after the fullscreen target exits.
-- Replaced the long 0.5.0 usage manual with a concise contract covering the
-  complete two-window partition, persistent workspace follower, fullscreen
-  small-window mode, explicit draft acknowledgement, transactional clipboard,
-  streamed verification and Visual Memory V2; the active `desktop-control`
-  skill now uses the same frontmatter-preserving document.
+- Replaced the long 0.5.0 usage manual with a concise repository-internal
+  contract covering the complete two-window partition, persistent workspace
+  follower, fullscreen small-window mode, explicit draft acknowledgement,
+  transactional clipboard, streamed verification and Visual Memory V2. The
+  document is no longer registered as the user-invocable `desktop-control`
+  skill.
 - Added the Codex Prism-managed desktop-control integration. The Prism toolbar
   switch persists its state, starts/stops this agent, enables/disables the
   ChatGPT workspace follower, and owns a removable `~/.codex/AGENTS.md` block
   that tells Codex to use the internal desktop tools proactively without the
   user naming them. Disabling the switch or Prism removes the instruction and
   stops the managed runtime.
+- Added [integration/codex-prism.json](integration/codex-prism.json) as the
+  declarative one-way dependency contract. Prism reads runtime port/Python,
+  agent title, follower timings and internal manual path from this manifest;
+  Desktop Agent remains standalone and has no Prism runtime dependency.
 
 ## 0.4.0 - 2026-12-30
 

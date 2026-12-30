@@ -5,6 +5,12 @@
 
 一个面向 AI 调用、无人工界面的 Windows 桌面辅助应用。它把 DXGI 捕获、Win32 鼠标键盘、异步任务、区域指纹监视和验证集中在一个当前用户常驻进程中，AI 通过本地结构化 RPC 使用，不再管理多个 PTY、拼接 Base64 分块或猜测 `ok:true`。
 
+## 与 Codex Prism 的关系
+
+Desktop Agent 是独立运行的服务；Codex Prism 是唯一提供用户开关、持久化状态、生命周期托管和“主动使用内部工具”指令的上层应用。依赖方向只有 `Codex Prism → Desktop Agent`，Desktop Agent 不导入 Prism 代码，也不反向控制 Prism。
+
+双方通过 [integration/codex-prism.json](integration/codex-prism.json) 交换版本化契约：Python/端口、代理窗口标题、跟随参数和内部手册路径。Prism 只通过公开 CLI/RPC 启动、停止、配置跟随器和查询状态。`desktop-control` 不再注册到 `~/.codex/skills`；AI 使用入口由 Prism 写入的受管 `~/.codex/AGENTS.md` 指令块提供，关闭 Prism 或开关时由 Prism 撤销。
+
 ## 启动与停止
 
 ```powershell
