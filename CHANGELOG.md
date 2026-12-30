@@ -1,0 +1,58 @@
+# Changelog
+
+## Unreleased
+
+- Added long-running daemon guardrails: adaptive draft-monitor cadence (`0.10s` while work or an unacknowledged draft is active, `1.0s` when idle), eviction of ordinary finished jobs beyond the latest 500, a 64-job pending action limit, and a hard cap of 8 active watchers with a default 300-second TTL. External-interference jobs retain their before/after context screenshots until daemon restart as requested.
+- `status` now exposes `job_queue`, `job_retention`, `watcher_policy`, and `runtime` counters so resident-process growth and cleanup can be monitored without attaching a debugger. Watcher status also reports `ttl_s`, `remaining_ms`, and `stopped_reason`; expiration publishes `watch_expired` and returns `watcher_expired` to active waiters.
+- Draft monitor status now reports `active_interval`, `idle_interval`, `polling_mode`, and `current_interval`. Active RPCs, queued actions, live watchers, and `wait_draft` callers wake an idle monitor immediately and temporarily restore the fast polling cadence.
+- `batch` steps now accept declarative `expect` postconditions with equality shorthand and `$eq/$ne/$exists/$in/$contains/$gt/$gte/$lt/$lte` operators. Each step reports `confirmed`, `unverified`, or `failed` with bounded evidence previews; invalid assertions are rejected before any step runs, failed assertions follow `stop_on_error`, and the batch-level verification status is `confirmed` only when no step failed and the final executed step passed its declared postcondition.
+- `arrange_window` now restores maximized windows without activating them, verifies the observed final rectangle instead of reporting `SetWindowPos` success alone, and compares the real foreground handle before/after placement.
+- `snapshot(wait_ready:true)` now requires its candidate stable frame to remain quiet for `ready_quiet_ms` (default 250 ms), preventing a briefly stable old page from being reported as ready before navigation starts without a half-second delay.
+- `click` accepts `center_of:[left,top,right,bottom]` so button targets resolve from their geometric center instead of hand-estimated corners; results echo `center_resolution`.
+- `ui_tree` projects non-password editable values through UIA Property 30045, including `value`/`value_truncated` and value-aware query matching, so unsent composer drafts can be monitored as live steering hints when the user requests it.
+- Added a resident daemon `DraftMonitor` with persisted configuration, revisioned `priority:1000` draft events, `configure_draft_monitor`, `draft_status`, and condition-based `wait_draft`; the monitor survives daemon restarts and never reads password fields.
+- Draft monitoring now interrupts active work instead of only being checked between model turns: move, drag, scroll, per-character type, sleep, watcher waits, `snapshot wait_ready`, and batch steps stop promptly on an unacknowledged nonempty draft with a structured `draft_intervention` error. The default polling interval is reduced to 100 ms.
+- Standardized PowerShell Unicode calls on `agent_safe.py` with quote-free `key=value` tokens, avoiding both native-pipe code-page conversion and PowerShell 5 double-quote stripping without depending on `.ps1` execution policy. `agent.py --stdin` and `agent_safe.py` reject untrusted repeated `??` as possible pipe corruption; `agent.ps1` remains optional when script execution is allowed.
+- Split stage layout now sizes the agent window from the right-anchored target's observed left edge instead of assuming both windows receive exactly half the work area. Wider minimum-sized targets narrow the agent automatically, and both stage responses report `split_fit` with the measured overlap.
+
+## 0.3.0 - 2026-12-30
+
+### Performance
+
+- Replaced full-screen zero-frame scans with an exact coarse-sample fast path,
+  falling back to the full scan only when the sample is zero.
+- Removed JPEG Huffman optimization, which added latency without a useful size
+  benefit for model-facing UI screenshots.
+- Snapshot and watcher capture now copy only the requested ROI under the camera
+  lock, then perform PIL/NumPy encoding or fingerprinting after releasing it.
+- Fingerprint extraction avoids a redundant source array copy. Watchers use
+  contiguous NumPy buffers, a precomputed reference comparator, and vectorized
+  frame-difference calculations.
+- `wait_watch` waits on the watcher condition variable instead of polling every
+  40 ms.
+- `window_hwnd` lookups use a validated direct Win32 path instead of describing
+  every visible top-level window. Drag resolves its bound window once for both
+  endpoints.
+- The local TCP endpoints use `TCP_NODELAY`, and the CLI sends one normal RPC
+  instead of a preflight `ping` followed by the real request.
+
+### Reliability
+
+- Async action jobs are serialized across their full lifecycle, preventing two
+  requests from interleaving physical mouse/keyboard input or telemetry.
+- `scroll` with `steps: 0` is a true no-op; it no longer emits one unintended
+  wheel notch.
+- Constant fingerprints with different luminance now report correlation `0.0`
+  instead of a false `1.0`.
+- Snapshot encoding options, fingerprint grid size, and request body shape are
+  validated with structured errors before expensive work starts.
+- Oversized, malformed, non-object, and unauthenticated requests receive
+  structured JSON errors where a response can be written.
+- Daemon and standalone desktop-control shutdown now release the DXGI camera;
+  changing camera output index releases the previous camera first.
+- Temporary batch stage overrides restore the complete previous stage state.
+
+### Compatibility
+
+- Existing RPC method names and normal parameters remain supported. The version
+  reported by the daemon, CLI, and package is now `0.3.0`.
