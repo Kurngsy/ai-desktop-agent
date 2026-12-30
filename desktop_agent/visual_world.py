@@ -33,6 +33,7 @@ DEFAULT_MAX_WATCHERS = 32
 MAX_CONDITION_CHARS = 8192
 MAX_CONDITION_DEPTH = 8
 MAX_CONDITION_NODES = 64
+MAX_ANNOTATIONS = 64
 MAX_ANNOTATION_LABEL = 256
 MAX_ANNOTATION_NOTE = 2000
 
@@ -513,13 +514,11 @@ def validate_condition(expression):
                 _require_region_id(spec["region_id"])
             return
         if operator == "changed":
-            if not isinstance(spec, dict) or set(spec) - {"since_rev", "region_id", "min_changed_ratio"}:
-                raise ValueError("changed accepts since_rev, optional region_id and min_changed_ratio")
+            if not isinstance(spec, dict) or set(spec) - {"since_rev", "region_id"}:
+                raise ValueError("changed accepts since_rev and optional region_id")
             _require_revision(spec.get("since_rev"), "changed.since_rev")
             if "region_id" in spec:
                 _require_region_id(spec["region_id"])
-            if "min_changed_ratio" in spec:
-                _require_number(spec["min_changed_ratio"], "changed.min_changed_ratio", 0, 1)
             return
         if operator == "motion":
             _validate_numeric_ops(spec, "motion", 0, 1, ("gt", "gte", "lt", "lte", "min", "max"))
@@ -642,6 +641,12 @@ def evaluate_condition(expression, scene):
             return {"satisfied": satisfied, "evidence": {"region_id": spec["region_id"], "exists": region is not None}}
         if operator == "annotation":
             annotation = region.get("annotation") if region else None
+            if annotation is None:
+                annotation = next(
+                    (item for item in scene.get("annotations") or []
+                     if item.get("region_id") == spec["region_id"]),
+                    None,
+                )
             satisfied = bool(annotation)
             if satisfied and "label_contains" in spec:
                 satisfied = spec["label_contains"] in str(annotation.get("label", ""))
@@ -881,7 +886,14 @@ class VisualWorld:
                 if not key.startswith("_") and key not in ("reference_signature", "last_signature", "manual_bbox")}
 
     def _apply_annotations_locked(self, scene, frame, previous_frame, captured_mono):
-        public_regions = [copy.deepcopy(region) for region in scene["regions"]]
+        manual_ids = {
+            annotation["region_id"] for annotation in self.annotations.values()
+            if annotation.get("manual_bbox")
+        }
+        public_regions = [
+            copy.deepcopy(region) for region in scene["regions"]
+            if not (region.get("id") in manual_ids and region.get("annotation"))
+        ]
         internal_regions = {region["id"]: region for region in scene.get("_regions_internal", [])}
         offset_x, offset_y = scene.get("offset", [0, 0])
         manual_regions = []
@@ -929,33 +941,36 @@ class VisualWorld:
             manual_regions.append(manual_region)
         scene["regions"] = manual_regions + public_regions
 
-    def _evaluate_watches_locked(self, scene):
+    def _expire_visual_watches_locked(self, scene_rev):
         monotonic_now = self.monotonic()
         for watch in list(self.watches.values()):
             if watch["status"] != "active":
                 continue
             if watch.get("deadline_monotonic") is not None and monotonic_now >= watch["deadline_monotonic"]:
                 watch["status"] = "timeout"
-                watch["finished_rev"] = scene["rev"]
+                watch["finished_rev"] = scene_rev
                 self.publish({
                     "type": "visual_condition",
                     "world_id": self.world_id,
                     "watch_id": watch["watch_id"],
                     "name": watch["name"],
                     "state": "timeout",
-                    "scene_rev": scene["rev"],
+                    "scene_rev": scene_rev,
                     "evidence": {"timeout_s": watch["timeout_s"]},
                 })
                 self.finished_watches.append(self._watch_public(watch))
                 del self.watches[watch["watch_id"]]
+
+    def _evaluate_watches_locked(self, scene):
+        self._expire_visual_watches_locked(scene["rev"])
+        for watch in list(self.watches.values()):
+            if watch["status"] != "active":
                 continue
             result = evaluate_condition(watch["expression"], scene)
             was_satisfied = watch["was_satisfied"]
             watch["last_evaluated_rev"] = scene["rev"]
             watch["last_evidence"] = result["evidence"]
             if result["satisfied"] and not was_satisfied:
-                watch["status"] = "satisfied"
-                watch["finished_rev"] = scene["rev"]
                 watch["fired_count"] += 1
                 self.publish({
                     "type": "visual_condition",
@@ -967,9 +982,12 @@ class VisualWorld:
                     "evidence": result["evidence"],
                 })
                 if watch["once"]:
+                    watch["status"] = "satisfied"
+                    watch["finished_rev"] = scene["rev"]
                     self.finished_watches.append(self._watch_public(watch))
                     del self.watches[watch["watch_id"]]
                 else:
+                    watch["status"] = "active"
                     watch["was_satisfied"] = True
             else:
                 watch["was_satisfied"] = bool(result["satisfied"])
@@ -991,6 +1009,7 @@ class VisualWorld:
                 with self.lock:
                     offset = meta.get("offset") or [0, 0]
                     internal_scene = self.tracker.update(frame, captured_ms=captured_ms, offset=offset)
+                    internal_scene["offset"] = [int(offset[0]), int(offset[1])]
                     previous_frame = self.previous_frame
                     self._apply_annotations_locked(internal_scene, frame, previous_frame, captured_mono)
                     scene = {key: copy.deepcopy(value) for key, value in internal_scene.items()
@@ -1035,6 +1054,9 @@ class VisualWorld:
                             "error": dict(self.last_error),
                             "scene_rev": self.current_scene["rev"] if self.current_scene else None,
                         })
+                    self._expire_visual_watches_locked(
+                        self.current_scene["rev"] if self.current_scene else None
+                    )
                     self.condition.notify_all()
                 raise
 
@@ -1121,11 +1143,26 @@ class VisualWorld:
                 baseline_rev = later[0] if later else revisions[-1]
             baseline_thumb = self.scenes[baseline_rev]["thumb"]
             current_thumb, _, _ = _resize_for_analysis(self.current_frame, int(self.config["analysis_width"]))
-            analysis = analyze_frame(
-                current_thumb,
-                previous=baseline_thumb,
-                analysis_width=int(self.config["analysis_width"]),
-            )
+            baseline_scene = self.scenes[baseline_rev]["scene"]
+            baseline_dimensions = [int(baseline_scene["width"]), int(baseline_scene["height"])]
+            current_dimensions = [int(self.current_scene["width"]), int(self.current_scene["height"])]
+            dimensions_changed = baseline_dimensions != current_dimensions
+            if dimensions_changed:
+                analysis = {
+                    "motion": {
+                        "mean_delta": None,
+                        "changed_ratio": None,
+                        "score": None,
+                        "active_ratio": None,
+                    },
+                    "changes": [],
+                }
+            else:
+                analysis = analyze_frame(
+                    current_thumb,
+                    previous=baseline_thumb,
+                    analysis_width=int(self.config["analysis_width"]),
+                )
             scale_x = float(self.current_scene["width"]) / float(current_thumb.shape[1])
             scale_y = float(self.current_scene["height"]) / float(current_thumb.shape[0])
             changes = []
@@ -1141,6 +1178,10 @@ class VisualWorld:
                 "current_rev": current_rev,
                 "baseline_rev": baseline_rev,
                 "baseline_expired": bool(baseline_expired),
+                "comparable": not dimensions_changed,
+                "dimensions_changed": bool(dimensions_changed),
+                "baseline_dimensions": baseline_dimensions,
+                "current_dimensions": current_dimensions,
                 "motion": analysis["motion"],
                 "changes": changes,
                 "change_count": len(changes),
@@ -1167,6 +1208,8 @@ class VisualWorld:
         with self.lock:
             if self.current_scene is None or self.current_frame is None:
                 raise ValueError("visual world has not captured a scene yet")
+            if region_id not in self.annotations and len(self.annotations) >= MAX_ANNOTATIONS:
+                raise ValueError("visual annotation limit %d reached" % MAX_ANNOTATIONS)
             if region_id is not None:
                 region = _find_scene_region(self.current_scene, region_id)
                 if region is None:
@@ -1206,12 +1249,14 @@ class VisualWorld:
             if manual_bbox is not None:
                 self.next_annotation_id += 1
             self.annotations[region_id] = annotation
-            if manual_bbox is not None:
-                # Refresh the current public scene immediately so callers can
-                # inspect or query the new annotation without waiting a frame.
-                self._apply_annotations_locked(
-                    self.current_scene, self.current_frame, self.previous_frame, self.monotonic()
-                )
+            # Refresh the current public scene immediately so callers can
+            # inspect or query the new annotation without waiting a frame.
+            self._apply_annotations_locked(
+                self.current_scene, self.current_frame, self.previous_frame, self.monotonic()
+            )
+            self.current_scene["annotations"] = [
+                self._annotation_public(item) for item in self.annotations.values()
+            ]
             return self._annotation_public(annotation)
 
     def unannotate(self, region_id):
@@ -1268,8 +1313,6 @@ class VisualWorld:
                 watch["last_evaluated_rev"] = self.current_scene["rev"]
                 watch["last_evidence"] = result["evidence"]
                 if result["satisfied"] and fire_if_satisfied:
-                    watch["status"] = "satisfied"
-                    watch["finished_rev"] = self.current_scene["rev"]
                     watch["fired_count"] += 1
                     self.publish({
                         "type": "visual_condition",
@@ -1281,9 +1324,12 @@ class VisualWorld:
                         "evidence": result["evidence"],
                     })
                     if once:
+                        watch["status"] = "satisfied"
+                        watch["finished_rev"] = self.current_scene["rev"]
                         self.finished_watches.append(self._watch_public(watch))
                         del self.watches[watch_id]
                     else:
+                        watch["status"] = "active"
                         watch["was_satisfied"] = True
                 else:
                     watch["was_satisfied"] = bool(result["satisfied"])
@@ -1344,9 +1390,16 @@ class VisualWorld:
                     self.condition.wait(max(0.001, min(0.25, remaining)))
 
     def clear(self, restart=True):
+        if not restart:
+            self.stop()
+            with self.lock:
+                self._reset_state_locked()
+                self.running = False
+                self.thread = None
+                return self.status()
         with self.lock:
             keep_running = self.running
-            if keep_running and restart:
+            if keep_running:
                 # The capture thread keeps running; resetting state is enough.
                 self._reset_state_locked()
                 self.running = keep_running

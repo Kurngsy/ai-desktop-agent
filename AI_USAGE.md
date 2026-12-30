@@ -729,7 +729,7 @@ Watcher 只证明像素变/没变，UIA 只证明当前暴露的结构；二者�
 {"method":"visual_diff","params":{"since_rev":42,"include_images":false,"max_changes":12}}
 ```
 
-返回实际使用的 `baseline_rev`。历史不足时设置 `baseline_expired:true`，不会假装拥有已经淘汰的基线。`include_images:true` 时返回两张低分辨率内存图，仍不写磁盘。
+返回实际使用的 `baseline_rev`。历史不足时设置 `baseline_expired:true`，不会假装拥有已经淘汰的基线。捕获区域尺寸改变时返回 `dimensions_changed:true`、`comparable:false`、空 `changes` 和数值为 `null` 的运动测量，调用方不能把它当成无变化。`include_images:true` 时返回两张低分辨率内存图，仍不写磁盘。
 
 ### AI 自己的标注
 
@@ -741,7 +741,7 @@ AI 可以把已经作出的语义判断写回临时视觉世界。工具只保�
 {"method":"visual_unannotate","params":{"region_id":"V17"}}
 ```
 
-候选区域标注随同一视觉身份移动；显式框标注获得 `A<n>` 编号。被标注像素发生实质变化、候选消失或新布局把不同外观放进原位置时，标注标记为 `stale` 并发布一次 `visual_annotation_stale`。工具不会把“登录失败”自动改写成“网络错误”，也不会把旧标注转移给外观不同的新区域。
+候选区域标注随同一视觉身份移动；显式框标注获得 `A<n>` 编号。一个常驻视觉世界最多保留 64 个标注，超过上限的新标注会被拒绝。被标注像素发生实质变化、候选消失或新布局把不同外观放进原位置时，标注标记为 `stale` 并发布一次 `visual_annotation_stale`。工具不会把“登录失败”自动改写成“网络错误”，也不会把旧标注转移给外观不同的新区域。
 
 ### AI 定义的低级条件与异步事件
 

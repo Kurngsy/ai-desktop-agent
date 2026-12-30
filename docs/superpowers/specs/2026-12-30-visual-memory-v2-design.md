@@ -77,7 +77,7 @@ Asynchronous callers register `visual_watch_when`, end their turn, and read `eve
 ## Safety and resource limits
 
 - Default sample interval is 0.20 s, range 0.05 to 5.0 s. Analysis width defaults to 480 and is capped at 960.
-- Default history is 240 scenes and capped at 2000. Maximum active visual watchers is 32.
+- Default history is 240 scenes and capped at 2000. Maximum active visual watchers is 32 and resident annotations are capped at 64.
 - Condition documents are capped at 8192 JSON characters, depth 8 and 64 nodes.
 - Failed capture keeps the last valid scene, increments `failure_count`, publishes one availability event, and backs off without killing the daemon.
 - Window-bound capture resolves the visible intersection each time. `visual_status` and every scene report whether the target is foreground and whether its centre is topmost; the world does not infer semantic obstruction.

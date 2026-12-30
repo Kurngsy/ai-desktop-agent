@@ -192,6 +192,21 @@ class VisualWorldMemoryTests(unittest.TestCase):
         self.assertTrue(result["baseline_expired"])
         self.assertEqual(result["baseline_rev"], 2)
 
+    def test_diff_reports_incomparable_dimensions_after_capture_resize(self):
+        narrow = solid(30, 20, (0, 0, 0))
+        wide = solid(60, 20, (0, 0, 0))
+        world, clock, _ = self.make_world([narrow, wide], history=4, analysis_width=64)
+        world.sample_once()
+        clock.now += 0.3
+        world.sample_once()
+
+        result = world.diff(since_rev=1, include_images=False)
+
+        self.assertTrue(result["dimensions_changed"])
+        self.assertFalse(result["comparable"])
+        self.assertEqual(result["changes"], [])
+        self.assertIsNone(result["motion"]["changed_ratio"])
+
     def test_inspect_returns_a_memory_only_crop_with_coordinates_and_raw_metrics(self):
         frame = with_rectangle(solid(200, 120, (0, 0, 0)), 40, 30, 60, 30, (255, 0, 0))
         world, _, _ = self.make_world([(frame, {"offset": [300, 200]})])
@@ -228,6 +243,56 @@ class VisualWorldMemoryTests(unittest.TestCase):
         stale_events = [event for event in events if event.get("type") == "visual_annotation_stale"]
         self.assertEqual(len(stale_events), 1)
         self.assertEqual(stale_events[0]["region_id"], "A1")
+
+    def test_candidate_annotation_is_visible_immediately_before_another_frame(self):
+        frame = with_rectangle(solid(180, 120, (0, 0, 0)), 30, 30, 30, 24, (255, 0, 0))
+        world, _, _ = self.make_world([frame])
+        scene = world.sample_once()
+        region_id = scene["regions"][0]["id"]
+
+        world.annotate(region_id=region_id, label="AI candidate label")
+        immediate = world.brief()
+        evaluated = evaluate_condition(
+            {"annotation": {"region_id": region_id, "label_contains": "candidate", "stale": False}},
+            immediate,
+        )
+
+        region = next(item for item in immediate["regions"] if item["id"] == region_id)
+        self.assertEqual(region["annotation"]["label"], "AI candidate label")
+        self.assertTrue(evaluated["satisfied"])
+
+    def test_adding_a_candidate_annotation_does_not_duplicate_existing_manual_regions(self):
+        frame = with_rectangle(solid(180, 120, (0, 0, 0)), 30, 30, 30, 24, (255, 0, 0))
+        world, _, _ = self.make_world([frame])
+        scene = world.sample_once()
+        candidate_id = scene["regions"][0]["id"]
+        world.annotate(bbox=[10, 10, 12, 12], label="manual")
+
+        world.annotate(region_id=candidate_id, label="candidate")
+        immediate = world.brief()
+
+        manual = [region for region in immediate["regions"] if region["id"] == "A1"]
+        self.assertEqual(len(manual), 1)
+
+    def test_manual_annotation_keeps_physical_offset_across_samples(self):
+        frame = with_rectangle(solid(180, 120, (0, 0, 0)), 30, 30, 30, 24, (255, 0, 0))
+        world, clock, _ = self.make_world([(frame, {"offset": [300, 200]})])
+        world.sample_once()
+        created = world.annotate(bbox=[30, 30, 30, 24], label="offset region")
+        clock.now += 0.3
+        refreshed = world.sample_once()
+
+        region = next(item for item in refreshed["regions"] if item["id"] == created["region_id"])
+        self.assertEqual(region["bbox"][:2], [330, 230])
+
+    def test_annotation_count_is_hard_bounded(self):
+        frame = solid(180, 120, (0, 0, 0))
+        world, _, _ = self.make_world([frame])
+        world.sample_once()
+        for index in range(64):
+            world.annotate(bbox=[index % 100, index % 60, 2, 2], label="item-%d" % index)
+        with self.assertRaises(ValueError):
+            world.annotate(bbox=[10, 10, 2, 2], label="over limit")
 
 
 def condition_scene():
@@ -290,6 +355,18 @@ class ConditionTests(unittest.TestCase):
 
         self.assertTrue(evaluate_condition(expression, scene)["satisfied"])
 
+    def test_annotation_condition_can_observe_a_stale_missing_region(self):
+        scene = condition_scene()
+        scene["regions"] = []
+        scene["annotations"] = [
+            {"region_id": "V8", "label": "old AI label", "stale": True}
+        ]
+        result = evaluate_condition(
+            {"annotation": {"region_id": "V8", "stale": True, "label_contains": "old"}},
+            scene,
+        )
+        self.assertTrue(result["satisfied"])
+
     def test_invalid_or_unbounded_conditions_are_rejected_before_storage(self):
         invalid = [
             {"made_up": {}},
@@ -298,6 +375,7 @@ class ConditionTests(unittest.TestCase):
             {"not": [{"scene_rev": {"gte": 1}}]},
             {"scene_rev": {"gte": True}},
             {"motion": {"gt": float("inf")}},
+            {"changed": {"since_rev": 1, "min_changed_ratio": 0.2}},
         ]
         for expression in invalid:
             with self.subTest(expression=expression):
@@ -406,6 +484,95 @@ class VisualConditionWatchTests(unittest.TestCase):
         satisfied = [event for event in events if event.get("watch_id") == watch["watch_id"]]
         self.assertEqual(len(satisfied), 1)
         self.assertEqual(satisfied[0]["state"], "satisfied")
+
+    def test_non_one_shot_watch_rearms_after_each_false_to_true_transition(self):
+        dark = solid(160, 100, (0, 0, 0))
+        bright = solid(160, 100, (255, 255, 255))
+        events = []
+        world, clock = self.make_world([dark, bright, dark, bright], events)
+        world.sample_once()
+        watch = world.watch_when(
+            {"brightness": {"min": 200}}, once=False, timeout_s=5.0
+        )
+        for _ in range(3):
+            clock.now += 0.2
+            world.sample_once()
+
+        satisfied = [
+            event for event in events
+            if event.get("watch_id") == watch["watch_id"] and event.get("state") == "satisfied"
+        ]
+        self.assertEqual(len(satisfied), 2)
+        self.assertEqual(world.watch_status(watch["watch_id"])["status"], "active")
+
+
+class VisualWorldLifecycleTests(unittest.TestCase):
+    @staticmethod
+    def wait_until(predicate, timeout=1.5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.01)
+        return False
+
+    def test_clear_without_restart_stops_background_sampling(self):
+        frame = solid(160, 100, (0, 0, 0))
+        world = VisualWorld(FakeCapture([frame]))
+        world.configure({"interval_s": 0.05, "analysis_width": 160, "stable_ms": 0})
+        world.start()
+        self.assertTrue(self.wait_until(lambda: world.status()["successful_samples"] >= 1))
+
+        cleared = world.clear(restart=False)
+        samples = world.status()["successful_samples"]
+        time.sleep(0.16)
+
+        self.assertFalse(cleared["running"])
+        self.assertEqual(world.status()["successful_samples"], samples)
+
+    def test_temporary_capture_failure_backs_off_and_recovers(self):
+        frame = solid(160, 100, (0, 0, 0))
+        events = []
+        attempts = []
+
+        def capture():
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise RuntimeError("temporary capture failure")
+            return frame.copy(), {}
+
+        world = VisualWorld(capture, publish=events.append)
+        world.configure({"interval_s": 0.05, "analysis_width": 160, "stable_ms": 0})
+        world.start()
+        try:
+            self.assertTrue(self.wait_until(lambda: world.status()["successful_samples"] >= 1))
+        finally:
+            world.stop()
+
+        unavailable = [event for event in events if event.get("type") == "visual_world_unavailable"]
+        self.assertEqual(len(unavailable), 1)
+        self.assertEqual(world.status()["failure_count"], 0)
+
+    def test_watch_timeout_still_fires_while_capture_is_unavailable(self):
+        events = []
+
+        def capture():
+            raise RuntimeError("capture unavailable")
+
+        world = VisualWorld(capture, publish=events.append)
+        world.configure({"interval_s": 0.05, "analysis_width": 160, "stable_ms": 0})
+        watch = world.watch_when({"scene_rev": {"gte": 1}}, timeout_s=0.08)
+        world.start()
+        try:
+            self.assertTrue(self.wait_until(
+                lambda: any(
+                    event.get("watch_id") == watch["watch_id"] and event.get("state") == "timeout"
+                    for event in events
+                ),
+                timeout=1.2,
+            ))
+        finally:
+            world.stop()
 
 
 if __name__ == "__main__":
