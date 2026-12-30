@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.7.0 - 2026-12-30
+
+- Added persistent local visual reflexes. An AI-authored neutral condition can
+  launch a previously defined visual skill when a non-recurring watcher moves
+  from false to true, without invoking any model inside the daemon.
+- Added `visual_reflex_define/list/get/delete/enable/disable/status`. Reflexes
+  support runtime `window_hwnd` bindings, one-shot mode, cooldown suppression,
+  busy-skill skipping, persistence in `runtime/visual_reflexes.json`, and
+  automatic rearming when a new visual world starts.
+- Reflexes with `$current_rev` defer until the first scene is available, then
+  materialize the real revision before registering their condition.
+- Fixed `visual_skill_stop` synchronous responses so a completed stop returns
+  the final `stopped` state instead of a pre-join `running` snapshot.
+- Manual `A<n>` annotations can now be reannotated through
+  `visual_annotate(region_id=...)`, preserving their identity and creation
+  history while refreshing the signature and clearing staleness.
+
 ## 0.6.0 - 2026-12-30
 
 - Added persistent AI-authored local visual skills. The daemon stores bounded

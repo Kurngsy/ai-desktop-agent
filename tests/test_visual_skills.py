@@ -244,6 +244,7 @@ class VisualSkillManagerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.manager.run("long-wait")
         stopped = self.manager.stop(run["run_id"])
+        self.assertEqual(stopped["status"], "stopped")
         self.world.condition_gate.set()
         self.assertTrue(self.wait_for(lambda: self.manager.status(run["run_id"])["status"] == "stopped"))
 

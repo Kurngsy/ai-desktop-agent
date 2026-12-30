@@ -605,11 +605,21 @@ class VisualSkillManager:
                     raise ValueError("visual skill run not found: %s" % run_id)
                 return {"stopped": False, "active": None}
             run["stop_requested"] = True
+            run["status"] = "stopping"
             stop_event.set()
-            public = self._public_run(run)
+            requested_run_id = run["run_id"]
         if thread is not None and thread is not threading.current_thread():
             thread.join(max(0.0, float(timeout)))
-        return public
+        with self.lock:
+            if self.active_run is not None and self.active_run["run_id"] == requested_run_id:
+                return self._public_run(self.active_run)
+            finished = next(
+                (item for item in self.finished_runs if item["run_id"] == requested_run_id),
+                None,
+            )
+            if finished is not None:
+                return copy.deepcopy(finished)
+            return {"run_id": requested_run_id, "status": "stopped", "stop_requested": True}
 
     def shutdown(self, timeout=3.0):
         self.stop(timeout=timeout)

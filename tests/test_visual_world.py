@@ -323,6 +323,29 @@ class VisualWorldMemoryTests(unittest.TestCase):
         region = next(item for item in refreshed["regions"] if item["id"] == created["region_id"])
         self.assertEqual(region["bbox"][:2], [330, 230])
 
+    def test_manual_region_can_be_reannotated_by_region_id_after_becoming_stale(self):
+        dark = solid(180, 120, (0, 0, 0))
+        red = with_rectangle(dark, 30, 30, 30, 24, (255, 0, 0))
+        blue = with_rectangle(dark, 30, 30, 30, 24, (0, 0, 255))
+        world, _, _ = self.make_world([red, blue])
+        world.sample_once()
+        created = world.annotate(bbox=[30, 30, 30, 24], label="old manual label")
+        world.sample_once()
+
+        updated = world.annotate(
+            region_id=created["region_id"],
+            label="new manual label",
+            note="reannotated by AI",
+        )
+        immediate = world.brief()
+
+        self.assertEqual(updated["region_id"], created["region_id"])
+        self.assertFalse(updated["stale"])
+        self.assertEqual(len(world.annotations), 1)
+        region = next(item for item in immediate["regions"] if item["id"] == created["region_id"])
+        self.assertEqual(region["annotation"]["label"], "new manual label")
+        self.assertEqual(region["annotation"]["note"], "reannotated by AI")
+
     def test_unannotating_manual_box_removes_synthetic_region_immediately(self):
         world, _, _ = self.make_world([solid(180, 120, (0, 0, 0))])
         world.sample_once()

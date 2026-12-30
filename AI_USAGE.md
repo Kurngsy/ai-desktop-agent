@@ -220,6 +220,8 @@ batch 最后步骤应有 `expect`。支持 `$eq/$ne/$exists/$in/$contains/$gt/$g
 | `visual_watch_when` / `visual_wait` | 用稳定性、运动、亮度、边缘、颜色距离、annotation 状态等组合条件等待事件 |
 | `visual_watch_status` / `visual_watch_stop` / `visual_clear` | 管理事件和清空内存 |
 
+候选区域和手工 `A<n>` 区域都可以用 `visual_annotate(region_id=..., label=..., note=...)` 重标注。手工区域重标注保留原 ID 和创建历史，刷新当前像素签名并清除 stale；用于在 AI 已经接受区域外观变化后重新建立语义关联。
+
 视觉世界在后台低优先级运行，交互请求、动作和 watcher 活跃时让出资源；空闲时几何退避。条件匹配只说明测得事实成立，最终语义仍应结合快照判断。
 
 ### Local Visual Skills
@@ -266,6 +268,37 @@ batch 最后步骤应有 `expect`。支持 `$eq/$ne/$exists/$in/$contains/$gt/$g
 
 管理接口：`visual_skill_list`、`visual_skill_get`、`visual_skill_delete`、`visual_skill_status`、`visual_skill_stop`。运行过程另以 `visual_skill_note` 和最终 `visual_skill_run` 事件发布。
 
+### Local Visual Reflexes
+
+视觉反射把 AI 编写的 Visual Memory 条件绑定到一个已经存在的视觉技能。daemon 只在 watcher 条件从 false 变为 true 时尝试启动技能，不调用模型，也不允许反射内联 action 或代码；真正输入仍完全来自被引用技能的安全步骤。反射定义持久化到 `runtime/visual_reflexes.json`，最多 32 条。
+
+```json
+{
+  "method":"visual_reflex_define",
+  "params":{
+    "name":"changed-then-recover",
+    "description":"AI-defined local reflex",
+    "condition":{"changed":{"since_rev":"$current_rev","region_id":"V7"}},
+    "skill":"wait-change-and-click-submit",
+    "bindings":{"window_hwnd":12345},
+    "once":false,
+    "cooldown_s":2.0,
+    "fire_if_satisfied":false,
+    "allow_foreground_takeover":false,
+    "enabled":true
+  }
+}
+```
+
+- 默认 `fire_if_satisfied:false`，注册时已经满足的条件不会立即触发输入；必须出现真实的 false→true 转换。
+- `once:true` 成功触发一次后自动禁用并持久化；`cooldown_s` 内的后续转换发布 `visual_reflex(state:"suppressed")`。
+- 另一个技能正在运行时不会排队抢占，而是发布 `visual_reflex(state:"skipped",reason:"skill_busy_or_unavailable")`，也不消耗 cooldown 或 once。
+- 条件里的 `"$current_rev"` 在 visual world 首个场景就绪后才物化并注册，避免在 revision=0 时误触发。
+- 尝试启动前先发布 `visual_reflex(state:"launching")`，成功取得 run 后发布 `visual_reflex(state:"fired",run_id:...)`；技能随后仍独立发布 `visual_skill_note` 和最终的 `visual_skill_run`。
+- `visual_start` 绑定新 world 时自动重新布防；`visual_stop`、disable 或删除会撤销对应 watcher。
+
+管理接口：`visual_reflex_define/list/get/delete/enable/disable/status`。
+
 ## 11. 干扰与长期运行
 
 - `foreground_not_target`、`target_obscured_at_point`、`pointer_off_target`、`window_state_changed`：不连续重试，先重新观察再决定。
@@ -295,4 +328,5 @@ batch 最后步骤应有 `expect`。支持 `$eq/$ne/$exists/$in/$contains/$gt/$g
 | Watcher | `watch_start,watch_reference,watch_verify,watch_status,watch_stop,wait_watch,events` |
 | 视觉 | `visual_start,visual_stop,visual_status,visual_brief,visual_inspect,visual_diff,visual_annotate,visual_unannotate,visual_watch_when,visual_watch_status,visual_watch_stop,visual_wait,visual_clear` |
 | 视觉技能 | `visual_skill_define,visual_skill_list,visual_skill_get,visual_skill_delete,visual_skill_run,visual_skill_status,visual_skill_stop` |
+| 视觉反射 | `visual_reflex_define,visual_reflex_list,visual_reflex_get,visual_reflex_delete,visual_reflex_enable,visual_reflex_disable,visual_reflex_status` |
 | 上下文 | `configure_context,get_context` |

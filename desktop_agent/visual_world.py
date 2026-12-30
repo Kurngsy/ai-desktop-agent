@@ -1309,17 +1309,26 @@ class VisualWorld:
                 raise ValueError("visual world has not captured a scene yet")
             if region_id not in self.annotations and len(self.annotations) >= MAX_ANNOTATIONS:
                 raise ValueError("visual annotation limit %d reached" % MAX_ANNOTATIONS)
+            existing = self.annotations.get(region_id) if region_id is not None else None
+            reusing_manual = bool(existing and existing.get("manual_bbox") and bbox is None)
             if region_id is not None:
-                region = _find_scene_region(self.current_scene, region_id)
-                if region is None:
-                    raise ValueError("unknown visual region: %s" % region_id)
-                internal = next(
-                    (item for item in self.tracker._previous_regions if item["id"] == region_id), None
-                )
-                if internal is None:
-                    raise ValueError("region no longer has a trackable visual signature: %s" % region_id)
-                manual_bbox = None
-                signature = list(internal.get("_signature") or [])
+                if reusing_manual:
+                    manual_bbox = list(existing["manual_bbox"])
+                    measured = _measure_local_box(
+                        self.current_frame, manual_bbox, self.previous_frame
+                    )
+                    signature = measured["signature"]
+                else:
+                    region = _find_scene_region(self.current_scene, region_id)
+                    if region is None:
+                        raise ValueError("unknown visual region: %s" % region_id)
+                    internal = next(
+                        (item for item in self.tracker._previous_regions if item["id"] == region_id), None
+                    )
+                    if internal is None:
+                        raise ValueError("region no longer has a trackable visual signature: %s" % region_id)
+                    manual_bbox = None
+                    signature = list(internal.get("_signature") or [])
             else:
                 if not isinstance(bbox, list) or len(bbox) != 4:
                     raise ValueError("bbox must be [x,y,width,height] in capture-local pixels")
@@ -1330,12 +1339,18 @@ class VisualWorld:
                 manual_bbox = [x, y, width, height]
                 measured = _measure_local_box(self.current_frame, manual_bbox, self.previous_frame)
                 signature = measured["signature"]
+                existing = None
+            created_rev = existing.get("created_rev", self.current_scene["rev"]) if existing else self.current_scene["rev"]
+            created_ms = existing.get("created_ms", self.current_scene["captured_ms"]) if existing else self.current_scene["captured_ms"]
             annotation = {
                 "region_id": region_id,
                 "label": label.strip(),
                 "note": note,
-                "created_rev": self.current_scene["rev"],
-                "created_ms": self.current_scene["captured_ms"],
+                "created_rev": created_rev,
+                "created_ms": created_ms,
+                "revision": int(existing.get("revision", 1)) + 1 if existing else 1,
+                "updated_rev": self.current_scene["rev"],
+                "updated_ms": self.current_scene["captured_ms"],
                 "stale": False,
                 "stale_reason": None,
                 "stale_rev": None,
@@ -1345,7 +1360,7 @@ class VisualWorld:
                 "stable_since_ms": self.current_scene["captured_ms"],
                 "last_changed_rev": self.current_scene["rev"],
             }
-            if manual_bbox is not None:
+            if manual_bbox is not None and not reusing_manual:
                 self.next_annotation_id += 1
             self.annotations[region_id] = annotation
             # Refresh the current public scene immediately so callers can

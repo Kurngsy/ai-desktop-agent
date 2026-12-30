@@ -41,6 +41,11 @@ except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
     from visual_skills import VisualSkillManager
 
 try:
+    from desktop_agent.visual_reflexes import VisualReflexManager
+except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
+    from visual_reflexes import VisualReflexManager
+
+try:
     from desktop_agent.clipboard_safety import (
         ClipboardSafetyError,
         finish_clipboard_text,
@@ -118,7 +123,7 @@ BASE.user32.SetWindowPlacement.restype = wintypes.BOOL
 
 DEFAULT_PORT = 17832
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 WINDOW_HINT_LIMIT = 20
 MAX_FINGERPRINT_CELLS = 4096
 MAX_RETAINED_FINISHED_JOBS = 500
@@ -155,6 +160,13 @@ DRAFT_ACTIVITY_EXEMPT_METHODS = frozenset((
     "visual_skill_run",
     "visual_skill_status",
     "visual_skill_stop",
+    "visual_reflex_define",
+    "visual_reflex_list",
+    "visual_reflex_get",
+    "visual_reflex_delete",
+    "visual_reflex_enable",
+    "visual_reflex_disable",
+    "visual_reflex_status",
     "configure_context",
     "configure_draft_monitor",
     "acknowledge_draft",
@@ -2038,6 +2050,12 @@ class AgentDaemon:
             runtime_path=self.runtime_dir / "visual_skills.json",
             serialize_error=serialize_error,
         )
+        self.visual_reflex_manager = VisualReflexManager(
+            world_provider=lambda: self.visual_world,
+            skill_manager_provider=lambda: self.visual_skill_manager,
+            publish=self.events.publish,
+            runtime_path=self.runtime_dir / "visual_reflexes.json",
+        )
         self.workspace_follower_lock = threading.RLock()
         self.workspace_follower = None
         self.workspace_follower_config = {}
@@ -2602,6 +2620,18 @@ class AgentDaemon:
                 return True
         return False
 
+    def _publish_visual_event(self, event):
+        event_id = self.events.publish(event)
+        try:
+            self.visual_reflex_manager.handle_event(event)
+        except Exception as error:
+            self.events.publish({
+                "type": "visual_reflex_internal_error",
+                "message": "%s: %s" % (type(error).__name__, error),
+                "source_event_id": event_id,
+            })
+        return event_id
+
     def _create_visual_world(self, config):
         world_config = {}
         for key in (
@@ -2612,7 +2642,7 @@ class AgentDaemon:
                 world_config[key] = config[key]
         world = VisualWorld(
             capture=lambda: self._capture_visual_frame(config),
-            publish=self.events.publish,
+            publish=self._publish_visual_event,
             should_yield=self._visual_world_should_yield,
         )
         world.configure(world_config)
@@ -2718,6 +2748,7 @@ class AgentDaemon:
         ):
             if key in params:
                 config[key] = params[key]
+        self.visual_reflex_manager.unbind_world()
         self.visual_skill_manager.stop()
         previous = self._stop_visual_world()
         world = self._create_visual_world(config)
@@ -2725,6 +2756,7 @@ class AgentDaemon:
             self.visual_config = dict(config)
             self.visual_world = world
         status = world.start()
+        self.visual_reflex_manager.bind_world(world)
         return {"ok": True, "visual_world": status, "config": self._public_visual_config(config)}
 
     @staticmethod
@@ -2744,6 +2776,7 @@ class AgentDaemon:
         return world
 
     def visual_stop(self, params=None):
+        self.visual_reflex_manager.unbind_world()
         self.visual_skill_manager.stop()
         stopped = self._stop_visual_world()
         if stopped is None:
@@ -2861,9 +2894,12 @@ class AgentDaemon:
             world.stop()
         result = world.clear(restart=restart)
         if not restart:
+            self.visual_reflex_manager.unbind_world()
             with self.visual_lock:
                 self.visual_world = None
                 self.visual_config = {}
+        else:
+            self.visual_reflex_manager.bind_world(world)
         return {"ok": True, "visual_world": result}
 
     def visual_skill_define(self, params):
@@ -2909,6 +2945,45 @@ class AgentDaemon:
             str(run_id) if run_id is not None else None
         )
         return {"ok": True, "stopped_run": result}
+
+    def visual_reflex_define(self, params):
+        return {"ok": True, "reflex": self.visual_reflex_manager.define(params)}
+
+    def visual_reflex_list(self, params=None):
+        return {"ok": True, **self.visual_reflex_manager.list()}
+
+    def visual_reflex_get(self, params):
+        name = params.get("name")
+        if not name:
+            raise ValueError("visual_reflex_get requires name")
+        return {"ok": True, "reflex": self.visual_reflex_manager.get(str(name))}
+
+    def visual_reflex_delete(self, params):
+        name = params.get("name")
+        if not name:
+            raise ValueError("visual_reflex_delete requires name")
+        return {"ok": True, **self.visual_reflex_manager.delete(str(name))}
+
+    def visual_reflex_enable(self, params):
+        name = params.get("name")
+        if not name:
+            raise ValueError("visual_reflex_enable requires name")
+        return {
+            "ok": True,
+            "reflex": self.visual_reflex_manager.set_enabled(str(name), True),
+        }
+
+    def visual_reflex_disable(self, params):
+        name = params.get("name")
+        if not name:
+            raise ValueError("visual_reflex_disable requires name")
+        return {
+            "ok": True,
+            "reflex": self.visual_reflex_manager.set_enabled(str(name), False),
+        }
+
+    def visual_reflex_status(self, params=None):
+        return {"ok": True, "visual_reflexes": self.visual_reflex_manager.status()}
 
     def _context_capture_enabled(self, params):
         if params.get("context_capture") is False:
@@ -5674,6 +5749,7 @@ class AgentDaemon:
             "context": context_state,
             "visual_world": self.visual_status()["visual_world"],
             "visual_skills": self.visual_skill_manager.status(),
+            "visual_reflexes": self.visual_reflex_manager.status(),
             "events_next": self.events.next_id,
         }
 
@@ -5702,6 +5778,12 @@ class AgentDaemon:
                     "AI-authored bounded deterministic step lists; one active run, "
                     "one execution/thinking stage cycle around input steps, and "
                     "existing draft, action serialization and interference checks apply"
+                ),
+                "visual_reflexes": (
+                    "AI-authored neutral condition to registered-skill bindings; "
+                    "the daemon may launch a skill on a false-to-true condition "
+                    "transition without invoking a model, subject to one active "
+                    "skill, optional cooldown/once semantics and all skill safety checks"
                 ),
                 "window_policy": (
                     "prepare_window resolves and binds a target, preserves a valid "
@@ -5802,6 +5884,20 @@ class AgentDaemon:
             return self.visual_skill_status(params)
         if method == "visual_skill_stop":
             return self.visual_skill_stop(params)
+        if method == "visual_reflex_define":
+            return self.visual_reflex_define(params)
+        if method == "visual_reflex_list":
+            return self.visual_reflex_list(params)
+        if method == "visual_reflex_get":
+            return self.visual_reflex_get(params)
+        if method == "visual_reflex_delete":
+            return self.visual_reflex_delete(params)
+        if method == "visual_reflex_enable":
+            return self.visual_reflex_enable(params)
+        if method == "visual_reflex_disable":
+            return self.visual_reflex_disable(params)
+        if method == "visual_reflex_status":
+            return self.visual_reflex_status(params)
         if method == "configure_draft_monitor":
             return self.configure_draft_monitor(params)
         if method == "configure_workspace_follower":
@@ -6123,6 +6219,7 @@ class AgentDaemon:
             self.server.shutdown()
 
     def close(self):
+        self.visual_reflex_manager.shutdown()
         self.visual_skill_manager.shutdown()
         self._stop_visual_world()
         with self.workspace_follower_lock:
