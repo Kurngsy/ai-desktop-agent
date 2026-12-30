@@ -414,6 +414,11 @@ class VisualReflexManager:
                     "reason": "cooldown",
                     "remaining_s": round(remaining, 3),
                     "scene_rev": event.get("scene_rev"),
+                    "verification": {
+                        "status": "unverified",
+                        "level": 0,
+                        "basis": ["suppressed_before_launch"],
+                    },
                 }
                 self._record_event(payload)
                 return payload
@@ -423,6 +428,11 @@ class VisualReflexManager:
                 "skill": definition["skill"],
                 "state": "launching",
                 "scene_rev": event.get("scene_rev"),
+                "verification": {
+                    "status": "unverified",
+                    "level": 1,
+                    "basis": ["launch_attempted"],
+                },
             })
             try:
                 run = self.skill_manager_provider().run(
@@ -439,6 +449,11 @@ class VisualReflexManager:
                     "reason": "skill_busy_or_unavailable",
                     "message": str(error),
                     "scene_rev": event.get("scene_rev"),
+                    "verification": {
+                        "status": "unverified",
+                        "level": 0,
+                        "basis": ["skill_not_launched"],
+                    },
                 }
                 self._record_event(payload)
                 return payload
@@ -450,6 +465,11 @@ class VisualReflexManager:
                     "state": "error",
                     "message": "%s: %s" % (type(error).__name__, error),
                     "scene_rev": event.get("scene_rev"),
+                    "verification": {
+                        "status": "unverified",
+                        "level": 0,
+                        "basis": ["reflex_launch_error"],
+                    },
                 }
                 self._record_event(payload)
                 return payload
@@ -462,6 +482,11 @@ class VisualReflexManager:
                 "state": "fired",
                 "run_id": run.get("run_id"),
                 "scene_rev": event.get("scene_rev"),
+                "verification": {
+                    "status": "unverified",
+                    "level": 1,
+                    "basis": ["skill_run_launched"],
+                },
             }
             if definition["once"]:
                 definition["enabled"] = False

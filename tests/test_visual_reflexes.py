@@ -127,6 +127,8 @@ class VisualReflexManagerTests(unittest.TestCase):
         self.assertEqual([event["state"] for event in fired], ["launching", "fired"])
         self.assertEqual(fired[-1]["state"], "fired")
         self.assertEqual(fired[-1]["run_id"], "vs-1")
+        self.assertEqual(fired[-1]["verification"]["status"], "unverified")
+        self.assertEqual(fired[-1]["verification"]["basis"], ["skill_run_launched"])
 
         self.clock.value += 1.0
         self.manager.handle_event({"type": "visual_condition", "watch_id": watch_id, "state": "satisfied"})

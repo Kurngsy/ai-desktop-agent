@@ -1,7 +1,7 @@
 # AI Desktop Agent
 
 供其他 AI 直接执行的完整操作规范、RPC 模板、干扰分类和最佳参数见 [AI_USAGE.md](AI_USAGE.md)。
-版本变化、代码强制策略以及 `0.6.0/0.7.0` 的本地视觉技能与反射器见 [CHANGELOG.md](CHANGELOG.md)。
+版本变化、代码强制策略以及 `0.6.0–0.8.0` 的视觉技能、反射器与证据回执见 [CHANGELOG.md](CHANGELOG.md)。
 
 一个面向 AI 调用、无人工界面的 Windows 桌面辅助应用。它把 DXGI 捕获、Win32 鼠标键盘、异步任务、区域指纹监视和验证集中在一个当前用户常驻进程中，AI 通过本地结构化 RPC 使用，不再管理多个 PTY、拼接 Base64 分块或猜测 `ok:true`。
 
@@ -99,6 +99,8 @@ $p | & F:\python38\python.exe -B agent.py snapshot --stdin
 0.6.0 新增本地视觉技能：AI 用 `visual_skill_define` 把视觉等待、按当前区域中心点击、标注、原始 action、sleep 和事件输出组合成有界步骤；`visual_skill_run` 异步运行整个技能，只进入和退出一趟执行/思考阶段。技能不调用模型，输入仍经过草稿、前台、干扰和串行化检查。详见 [AI_USAGE.md](AI_USAGE.md) 的 Local Visual Skills 小节。
 
 0.7.0 新增本地视觉反射器：`visual_reflex_define` 把 AI 编写的条件绑定到一个已注册技能；条件从 false 变为 true 时 daemon 可自行启动该技能，支持一次性、冷却、单技能忙碌跳过和 world 重启自动重新布防。详见 [AI_USAGE.md](AI_USAGE.md) 的 Local Visual Reflexes 小节。
+
+0.8.0 将证据等级固化为运行规则：含真实输入的技能默认必须在最后一次输入后声明 `visual_assert`，否则定义被拒绝；可选 `require_confirmation:false` 只能得到 `unverified`。每次运行都会生成带 SHA-256 的本地回执，明确记录 confirmed/unverified/failed、等级、输入遥测清洁度和成功后置条件。
 
 这套视觉层不接管鼠标键盘，也不依赖 Prism 的 DOM。当前精简版 Prism 的顶部计时岛和底部用量胶囊会产生局部小变化，应按实际关注区域观察，不能把全窗口完全静止当成所有任务的前置条件。
 

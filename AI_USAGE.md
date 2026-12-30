@@ -233,6 +233,7 @@ batch 最后步骤应有 `expect`。支持 `$eq/$ne/$exists/$in/$contains/$gt/$g
 | `type` | 作用 |
 |---|---|
 | `visual_wait` | 等待一个 Visual Memory 条件；`"$current_rev"` 在执行该步时替换为当前场景修订 |
+| `visual_assert` | 输入之后声明的机器后置条件；满足时成为本次运行的确认证据 |
 | `visual_click` | 按 `region_id` 或未失效的 `annotation_label` 找到唯一区域，以当前屏幕包围框中心执行真实点击 |
 | `visual_annotate` | 给当前 `region_id` 写入 AI 自己的标注 |
 | `action` | 执行已有 action 参数；不能覆盖 stage |
@@ -252,6 +253,7 @@ batch 最后步骤应有 `expect`。支持 `$eq/$ne/$exists/$in/$contains/$gt/$g
       {"type":"visual_click","annotation_label":"Submit","require_stable_ms":300},
       {"type":"visual_annotate","region_id":"V7","label":"submitted by this AI"},
       {"type":"action","params":{"op":"key","combo":"enter"}},
+      {"type":"visual_assert","condition":{"stable":{"for_ms":300}},"timeout_s":8},
       {"type":"emit","payload":{"sequence":"finished"}}
     ]
   }
@@ -266,7 +268,13 @@ batch 最后步骤应有 `expect`。支持 `$eq/$ne/$exists/$in/$contains/$gt/$g
 
 `bindings.window_hwnd` 用于给 live-region 点击和缺少窗口句柄的 action 绑定目标。技能在首次遇到输入步骤时进入一次执行阶段、结束时返回一次思考阶段；在它之前的 `visual_wait`/`sleep` 不占用交互阶段。所有输入仍走串行的真实 action job。任一步遇到草稿修订、动作干扰、条件超时、区域缺失/歧义、稳定性不足或输入失败都会停止剩余步骤并发布 `visual_skill_run(state:"failed")`；`visual_skill_stop` 可中断等待中的运行。结束返回思考阶段失败也会使整次运行记为 `stage_exit_failed`。
 
-管理接口：`visual_skill_list`、`visual_skill_get`、`visual_skill_delete`、`visual_skill_status`、`visual_skill_stop`。运行过程另以 `visual_skill_note` 和最终 `visual_skill_run` 事件发布。
+证据规则由代码强制：定义包含 `action` 或 `visual_click` 时，`require_confirmation` 默认 true，必须在最后一次输入步骤之后存在 `visual_assert`，否则定义阶段拒绝。只有显式传 `require_confirmation:false` 才允许无后置条件运行，此时最多为 `unverified`。
+
+每次运行返回 `verification`：`status` 为 `confirmed/unverified/failed`，`level` 0–3，另含 `domain`、`inputs_executed`、`clean_inputs`、`last_input_step`、成功后的 `postcondition` 与 `basis`。等级含义：0 无有效证据；1 仅派发/尝试；2 输入执行且遥测清洁但缺少最终后置条件；3 本机确定性步骤完成，或有清洁输入且最后一次输入之后的后置条件成功。任意后续输入都会使之前的 postcondition 失效。
+
+每次运行生成 `receipt`：包含技能 revision、定义 SHA-256、验证摘要、输入 job 证据、全部 postcondition 和 stage 退出结果，并写入 `runtime/visual_skill_receipts.json`。`visual_skill_receipts` 可按 `run_id` 或最近记录查询；它是本机执行证据，不代表模型对业务语义的独立确认。
+
+管理接口：`visual_skill_list`、`visual_skill_get`、`visual_skill_delete`、`visual_skill_status`、`visual_skill_stop`、`visual_skill_receipts`。运行过程另以 `visual_skill_note` 和最终 `visual_skill_run` 事件发布；最终事件同时带 verification 与回执摘要。
 
 ### Local Visual Reflexes
 
@@ -294,7 +302,7 @@ batch 最后步骤应有 `expect`。支持 `$eq/$ne/$exists/$in/$contains/$gt/$g
 - `once:true` 成功触发一次后自动禁用并持久化；`cooldown_s` 内的后续转换发布 `visual_reflex(state:"suppressed")`。
 - 另一个技能正在运行时不会排队抢占，而是发布 `visual_reflex(state:"skipped",reason:"skill_busy_or_unavailable")`，也不消耗 cooldown 或 once。
 - 条件里的 `"$current_rev"` 在 visual world 首个场景就绪后才物化并注册，避免在 revision=0 时误触发。
-- 尝试启动前先发布 `visual_reflex(state:"launching")`，成功取得 run 后发布 `visual_reflex(state:"fired",run_id:...)`；技能随后仍独立发布 `visual_skill_note` 和最终的 `visual_skill_run`。
+- 尝试启动前先发布 `visual_reflex(state:"launching")`，成功取得 run 后发布 `visual_reflex(state:"fired",run_id:...)`；两者都只携带 `unverified` 的启动证据（level 1）。真正结果只来自被启动技能最终的 `visual_skill_run.verification`。
 - `visual_start` 绑定新 world 时自动重新布防；`visual_stop`、disable 或删除会撤销对应 watcher。
 
 管理接口：`visual_reflex_define/list/get/delete/enable/disable/status`。
@@ -327,6 +335,6 @@ batch 最后步骤应有 `expect`。支持 `$eq/$ne/$exists/$in/$contains/$gt/$g
 | 草稿 | `configure_draft_monitor,draft_status,wait_draft,acknowledge_draft` |
 | Watcher | `watch_start,watch_reference,watch_verify,watch_status,watch_stop,wait_watch,events` |
 | 视觉 | `visual_start,visual_stop,visual_status,visual_brief,visual_inspect,visual_diff,visual_annotate,visual_unannotate,visual_watch_when,visual_watch_status,visual_watch_stop,visual_wait,visual_clear` |
-| 视觉技能 | `visual_skill_define,visual_skill_list,visual_skill_get,visual_skill_delete,visual_skill_run,visual_skill_status,visual_skill_stop` |
+| 视觉技能 | `visual_skill_define,visual_skill_list,visual_skill_get,visual_skill_delete,visual_skill_run,visual_skill_status,visual_skill_stop,visual_skill_receipts` |
 | 视觉反射 | `visual_reflex_define,visual_reflex_list,visual_reflex_get,visual_reflex_delete,visual_reflex_enable,visual_reflex_disable,visual_reflex_status` |
 | 上下文 | `configure_context,get_context` |

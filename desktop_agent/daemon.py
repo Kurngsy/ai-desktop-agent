@@ -123,7 +123,7 @@ BASE.user32.SetWindowPlacement.restype = wintypes.BOOL
 
 DEFAULT_PORT = 17832
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 WINDOW_HINT_LIMIT = 20
 MAX_FINGERPRINT_CELLS = 4096
 MAX_RETAINED_FINISHED_JOBS = 500
@@ -160,6 +160,7 @@ DRAFT_ACTIVITY_EXEMPT_METHODS = frozenset((
     "visual_skill_run",
     "visual_skill_status",
     "visual_skill_stop",
+    "visual_skill_receipts",
     "visual_reflex_define",
     "visual_reflex_list",
     "visual_reflex_get",
@@ -2945,6 +2946,16 @@ class AgentDaemon:
             str(run_id) if run_id is not None else None
         )
         return {"ok": True, "stopped_run": result}
+
+    def visual_skill_receipts(self, params=None):
+        params = params or {}
+        run_id = params.get("run_id")
+        if run_id is not None:
+            return {
+                "ok": True,
+                "receipt": self.visual_skill_manager.receipts(str(run_id)),
+            }
+        return {"ok": True, "receipts": self.visual_skill_manager.receipts()}
 
     def visual_reflex_define(self, params):
         return {"ok": True, "reflex": self.visual_reflex_manager.define(params)}
@@ -5785,6 +5796,12 @@ class AgentDaemon:
                     "transition without invoking a model, subject to one active "
                     "skill, optional cooldown/once semantics and all skill safety checks"
                 ),
+                "evidence_grades": (
+                    "input skills default to requiring visual_assert after the last "
+                    "input; best-effort overrides are unverified; confirmed requires "
+                    "a qualifying postcondition or local-only deterministic completion; "
+                    "receipts are SHA-256 hashed and persisted locally"
+                ),
                 "window_policy": (
                     "prepare_window resolves and binds a target, preserves a valid "
                     "half layout or fullscreen, chooses a half not covered by "
@@ -5884,6 +5901,8 @@ class AgentDaemon:
             return self.visual_skill_status(params)
         if method == "visual_skill_stop":
             return self.visual_skill_stop(params)
+        if method == "visual_skill_receipts":
+            return self.visual_skill_receipts(params)
         if method == "visual_reflex_define":
             return self.visual_reflex_define(params)
         if method == "visual_reflex_list":

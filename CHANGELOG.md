@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.8.0 - 2026-12-30
+
+- Enforced evidence grades in the local skill runtime. Definitions containing
+  real input now require a `visual_assert` after the last input by default;
+  omitting it is rejected at definition time.
+- Added explicit `require_confirmation:false` escape hatch for best-effort
+  input skills. Such runs may execute but can only finish `unverified`.
+- Every skill run now reports `verification.status` (`confirmed`, `unverified`
+  or `failed`), numeric level 0–3, evidence domain, clean/dirty input counts,
+  the last input step and the qualifying postcondition.
+- Added hashed local evidence receipts persisted in
+  `runtime/visual_skill_receipts.json`; each preserves definition revision/hash,
+  verification summary, input job evidence, postconditions and stage-exit
+  outcome. Query with `visual_skill_receipts`.
+- Reflex `fired` events explicitly remain `unverified` launch evidence; outcome
+  confirmation comes only from the launched skill's own verification.
+
 ## 0.7.0 - 2026-12-30
 
 - Added persistent local visual reflexes. An AI-authored neutral condition can

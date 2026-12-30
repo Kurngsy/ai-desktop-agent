@@ -80,6 +80,7 @@ class VisualSkillDaemonTests(unittest.TestCase):
             "method": "events", "params": {"since": 0, "timeout": 0.0, "limit": 100}
         })["events"]
         status = self.daemon.handle({"method": "visual_skill_status", "params": {}})
+        receipts = self.daemon.handle({"method": "visual_skill_receipts", "params": {}})
 
         self.assertEqual(
             [event["payload"] for event in events if event.get("type") == "visual_skill_note"],
@@ -88,6 +89,9 @@ class VisualSkillDaemonTests(unittest.TestCase):
         self.assertEqual(events[-1]["type"], "visual_skill_run")
         self.assertEqual(events[-1]["state"], "completed")
         self.assertEqual(status["visual_skills"]["defined"], 1)
+        self.assertEqual(receipts["receipts"]["count"], 1)
+        self.assertEqual(receipts["receipts"]["receipts"][0]["verification"]["status"], "confirmed")
+        self.assertEqual(len(receipts["receipts"]["receipts"][0]["sha256"]), 64)
 
 
 if __name__ == "__main__":

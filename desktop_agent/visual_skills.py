@@ -7,6 +7,7 @@ the daemon's existing action, stage, draft-intervention and interference path.
 
 import collections
 import copy
+import hashlib
 import json
 import math
 import os
@@ -27,7 +28,8 @@ MAX_DESCRIPTION = 512
 MAX_EMIT_BYTES = 4096
 ACTION_OPS = frozenset(("move", "click", "drag", "scroll", "key", "type"))
 STEP_TYPES = frozenset((
-    "visual_wait", "visual_click", "visual_annotate", "action", "sleep", "emit",
+    "visual_wait", "visual_assert", "visual_click", "visual_annotate",
+    "action", "sleep", "emit",
 ))
 
 
@@ -112,6 +114,7 @@ class VisualSkillManager:
         self.now_ms = now_ms or _now_ms
         self.monotonic = monotonic or time.monotonic
         self.runtime_path = Path(runtime_path)
+        self.receipt_path = self.runtime_path.with_name("visual_skill_receipts.json")
         self.lock = threading.RLock()
         self.skills = collections.OrderedDict()
         self.next_run_id = 1
@@ -119,8 +122,10 @@ class VisualSkillManager:
         self.active_stop = None
         self.active_thread = None
         self.finished_runs = collections.deque(maxlen=MAX_FINISHED_RUNS)
+        self.receipts_store = collections.deque(maxlen=MAX_FINISHED_RUNS)
         self.restore_error = None
         self._restore()
+        self._restore_receipts()
 
     def _restore(self):
         if not self.runtime_path.exists():
@@ -131,13 +136,32 @@ class VisualSkillManager:
             if not isinstance(records, list):
                 raise ValueError("visual skills file has no skills list")
             for record in records[:MAX_SKILLS]:
-                normalized = self._validate_definition(record)
+                legacy_record = copy.deepcopy(record)
+                if "require_confirmation" not in legacy_record:
+                    # Legacy definitions remain loadable, but any input skill
+                    # without the evidence field is treated as best-effort.
+                    legacy_record["require_confirmation"] = False
+                normalized = self._validate_definition(legacy_record)
                 normalized["revision"] = int(record.get("revision", 1))
                 normalized["updated_ms"] = float(record.get("updated_ms", self.now_ms()))
                 self.skills[normalized["name"]] = normalized
         except Exception as error:
             self.restore_error = "%s: %s" % (type(error).__name__, error)
             self.skills.clear()
+
+    def _restore_receipts(self):
+        if not self.receipt_path.exists():
+            return
+        try:
+            payload = json.loads(self.receipt_path.read_text(encoding="utf-8"))
+            items = payload.get("receipts") if isinstance(payload, dict) else None
+            if not isinstance(items, list):
+                return
+            for item in items[-MAX_FINISHED_RUNS:]:
+                if isinstance(item, dict):
+                    self.receipts_store.append(copy.deepcopy(item))
+        except Exception:
+            pass
 
     def _persist(self):
         self.runtime_path.parent.mkdir(parents=True, exist_ok=True)
@@ -152,6 +176,19 @@ class VisualSkillManager:
         )
         os.replace(str(temporary), str(self.runtime_path))
 
+    def _persist_receipts(self):
+        self.receipt_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.receipt_path.with_suffix(".tmp")
+        payload = {
+            "schemaVersion": 1,
+            "receipts": copy.deepcopy(list(self.receipts_store)),
+        }
+        temporary.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        os.replace(str(temporary), str(self.receipt_path))
+
     def _validate_step(self, step):
         if not isinstance(step, dict):
             raise ValueError("visual skill step must be an object")
@@ -160,12 +197,12 @@ class VisualSkillManager:
             raise ValueError("unsupported visual skill step type: %s" % kind)
         normalized = copy.deepcopy(step)
         normalized["type"] = kind
-        if kind == "visual_wait":
+        if kind in ("visual_wait", "visual_assert"):
             condition = normalized.get("condition")
             validate_condition(_replace_current_revision(condition, 0))
             normalized.setdefault("timeout_s", 10.0)
             normalized["timeout_s"] = _finite_number(
-                normalized["timeout_s"], "visual_wait.timeout_s", 0.01, 86400.0
+                normalized["timeout_s"], "%s.timeout_s" % kind, 0.01, 86400.0
             )
         elif kind == "visual_click":
             selectors = [key for key in ("region_id", "annotation_label") if normalized.get(key)]
@@ -227,12 +264,29 @@ class VisualSkillManager:
         steps = definition.get("steps")
         if not isinstance(steps, list) or not steps or len(steps) > MAX_STEPS:
             raise ValueError("skill.steps must contain between 1 and %d steps" % MAX_STEPS)
+        require_confirmation = definition.get("require_confirmation", True)
+        if not isinstance(require_confirmation, bool):
+            raise ValueError("require_confirmation must be boolean")
         normalized_steps = [self._validate_step(step) for step in steps]
+        input_indexes = [
+            index for index, step in enumerate(normalized_steps)
+            if step["type"] in ("action", "visual_click")
+        ]
+        if require_confirmation and input_indexes:
+            last_input = max(input_indexes)
+            if not any(
+                index > last_input and step["type"] == "visual_assert"
+                for index, step in enumerate(normalized_steps)
+            ):
+                raise ValueError(
+                    "state-changing visual skill requires visual_assert after its last input"
+                )
         return {
             "name": name,
             "description": description,
             "steps": normalized_steps,
             "step_count": len(normalized_steps),
+            "require_confirmation": require_confirmation,
         }
 
     def define(self, definition):
@@ -302,6 +356,7 @@ class VisualSkillManager:
             run = {
                 "run_id": run_id,
                 "name": name,
+                "definition_revision": definition["revision"],
                 "status": "running",
                 "started_ms": self.now_ms(),
                 "finished_ms": None,
@@ -309,6 +364,8 @@ class VisualSkillManager:
                 "step_index": None,
                 "current_step": None,
                 "results": [],
+                "verification": None,
+                "receipt": None,
                 "error": None,
                 "stop_requested": False,
             }
@@ -336,10 +393,136 @@ class VisualSkillManager:
         with self.lock:
             run.update(updates)
 
+    @staticmethod
+    def _definition_digest(definition):
+        canonical = {
+            "name": definition["name"],
+            "description": definition["description"],
+            "steps": definition["steps"],
+            "require_confirmation": definition["require_confirmation"],
+            "revision": definition["revision"],
+        }
+        encoded = json.dumps(
+            canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    @staticmethod
+    def _input_result_clean(result):
+        outer = result if isinstance(result, dict) else {}
+        nested = outer.get("result") if isinstance(outer.get("result"), dict) else outer
+        motion = nested.get("motion_telemetry") or {}
+        if motion:
+            if motion.get("external_pointer_interference"):
+                return False
+            if motion.get("pointer_on_target") is False:
+                return False
+        start = nested.get("start_telemetry") or {}
+        if start and (
+            start.get("external_pointer_interference") or start.get("pointer_on_target") is False
+        ):
+            return False
+        return nested.get("ok", True) is not False
+
+    @staticmethod
+    def _verification_summary(state, evidence):
+        inputs = evidence["inputs"]
+        clean_inputs = sum(1 for item in inputs if item["clean"])
+        postcondition = evidence.get("confirming_postcondition")
+        if state == "failed":
+            return {
+                "status": "failed",
+                "level": 0,
+                "domain": "desktop_visual" if inputs else "local",
+                "inputs_executed": len(inputs),
+                "clean_inputs": clean_inputs,
+                "last_input_step": evidence.get("last_input_step"),
+                "postcondition": copy.deepcopy(postcondition),
+                "basis": ["execution_failed"],
+            }
+        if state == "stopped":
+            return {
+                "status": "unverified",
+                "level": 1 if inputs else 0,
+                "domain": "desktop_visual" if inputs else "local",
+                "inputs_executed": len(inputs),
+                "clean_inputs": clean_inputs,
+                "last_input_step": evidence.get("last_input_step"),
+                "postcondition": None,
+                "basis": ["stopped_before_completion"],
+            }
+        if not inputs:
+            return {
+                "status": "confirmed",
+                "level": 3,
+                "domain": "local",
+                "inputs_executed": 0,
+                "clean_inputs": 0,
+                "last_input_step": None,
+                "postcondition": None,
+                "basis": ["local_daemon_steps_completed"],
+            }
+        basis = ["clean_inputs_%d_of_%d" % (clean_inputs, len(inputs))]
+        if clean_inputs != len(inputs):
+            basis.append("input_telemetry_dirty")
+        if postcondition is not None:
+            basis.append("visual_assert_after_last_input_%d" % postcondition["step_index"])
+            return {
+                "status": "confirmed",
+                "level": 3,
+                "domain": "desktop_visual",
+                "inputs_executed": len(inputs),
+                "clean_inputs": clean_inputs,
+                "last_input_step": evidence.get("last_input_step"),
+                "postcondition": copy.deepcopy(postcondition),
+                "basis": basis,
+            }
+        basis.append("postcondition_missing_after_last_input")
+        return {
+            "status": "unverified",
+            "level": 2 if clean_inputs == len(inputs) else 1,
+            "domain": "desktop_visual",
+            "inputs_executed": len(inputs),
+            "clean_inputs": clean_inputs,
+            "last_input_step": evidence.get("last_input_step"),
+            "postcondition": None,
+            "basis": basis,
+        }
+
+    def _build_receipt(self, run, definition, verification, evidence, state, stage_exit):
+        body = {
+            "receipt_id": "vr-" + run["run_id"],
+            "run_id": run["run_id"],
+            "skill": definition["name"],
+            "skill_revision": definition["revision"],
+            "definition_sha256": self._definition_digest(definition),
+            "started_ms": run["started_ms"],
+            "finished_ms": run["finished_ms"],
+            "state": state,
+            "verification": copy.deepcopy(verification),
+            "step_count": run["step_count"],
+            "step_types": [step["type"] for step in definition["steps"]],
+            "inputs": copy.deepcopy(evidence["inputs"]),
+            "postconditions": copy.deepcopy(evidence["postconditions"]),
+            "stage_exit_ok": bool(stage_exit.get("ok")) if isinstance(stage_exit, dict) else None,
+        }
+        canonical = json.dumps(
+            body, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        body["algorithm"] = "sha256"
+        body["sha256"] = hashlib.sha256(canonical).hexdigest()
+        return body
+
     def _run_worker(self, run, definition, bindings, world, allow_takeover, stop_event):
         entered = False
         state = "completed"
         error_payload = None
+        evidence = {
+            "inputs": [],
+            "postconditions": [],
+            "confirming_postcondition": None,
+            "last_input_step": None,
+        }
         stage_params = {"allow_foreground_takeover": bool(allow_takeover)}
         try:
             self.draft_check("before_visual_skill")
@@ -362,6 +545,29 @@ class VisualSkillManager:
                 result = self._execute_step(
                     run, definition, step, bindings, world, stop_event
                 )
+                if step["type"] in ("action", "visual_click"):
+                    evidence["last_input_step"] = index
+                    evidence["confirming_postcondition"] = None
+                    evidence["inputs"].append({
+                        "step_index": index,
+                        "type": step["type"],
+                        "job_id": result.get("job_id"),
+                        "clean": self._input_result_clean(result),
+                    })
+                elif step["type"] == "visual_assert":
+                    assertion = {
+                        "step_index": index,
+                        "condition": copy.deepcopy(step["condition"]),
+                        "scene_rev": result.get("scene_rev"),
+                        "evidence": copy.deepcopy(result.get("evidence")),
+                        "after_last_input": (
+                            evidence["last_input_step"] is not None
+                            and index > evidence["last_input_step"]
+                        ),
+                    }
+                    evidence["postconditions"].append(assertion)
+                    if assertion["after_last_input"]:
+                        evidence["confirming_postcondition"] = assertion
                 with self.lock:
                     run["results"].append({"index": index, "type": step["type"], "result": result})
         except _SkillStopped:
@@ -401,17 +607,27 @@ class VisualSkillManager:
                 elif error_payload is not None:
                     error_payload.setdefault("details", {})["stage_exit"] = exit_error["details"]["stage_exit"]
             finished_ms = self.now_ms()
+            verification = self._verification_summary(state, evidence)
+            verification["require_confirmation"] = bool(definition["require_confirmation"])
+            receipt = None
             with self.lock:
                 run["status"] = state
                 run["finished_ms"] = finished_ms
                 run["finished_in_ms"] = round(finished_ms - run["started_ms"], 2)
                 run["error"] = error_payload
                 run["stage_exit"] = copy.deepcopy(stage_exit)
+                run["verification"] = verification
+                receipt = self._build_receipt(
+                    run, definition, verification, evidence, state, stage_exit
+                )
+                run["receipt"] = receipt
                 public = self._public_run(run)
                 self.active_run = None
                 self.active_stop = None
                 self.active_thread = None
                 self.finished_runs.append(public)
+                self.receipts_store.append(copy.deepcopy(receipt))
+                self._persist_receipts()
             self.publish({
                 "type": "visual_skill_run",
                 "run_id": run["run_id"],
@@ -421,6 +637,9 @@ class VisualSkillManager:
                 "step_count": run["step_count"],
                 "finished_in_ms": run["finished_in_ms"],
                 "error": copy.deepcopy(error_payload),
+                "verification": copy.deepcopy(verification),
+                "receipt_id": receipt["receipt_id"],
+                "receipt_sha256": receipt["sha256"],
             })
 
     def _select_region(self, world, step):
@@ -460,18 +679,21 @@ class VisualSkillManager:
             remaining = deadline - self.monotonic()
             if remaining <= 0:
                 raise _SkillFailure(
-                    "visual_condition_timeout",
-                    "visual skill condition timed out",
+                    "visual_assertion_timeout" if step["type"] == "visual_assert" else "visual_condition_timeout",
+                    "visual skill postcondition timed out" if step["type"] == "visual_assert" else "visual skill condition timed out",
                     details={"condition": condition, "timeout_s": step["timeout_s"]},
                 )
             result = world.wait_condition(condition, timeout_s=min(0.25, remaining))
             if stop_event.is_set():
                 raise _SkillStopped()
             if result.get("satisfied"):
-                return {
+                result = {
                     "scene_rev": result.get("scene_rev"),
                     "evidence": copy.deepcopy(result.get("evidence")),
                 }
+                if step["type"] == "visual_assert":
+                    result["assertion_satisfied"] = True
+                return result
             if result.get("timed_out") and remaining <= 0.01:
                 continue
 
@@ -512,7 +734,7 @@ class VisualSkillManager:
 
     def _execute_step(self, run, definition, step, bindings, world, stop_event):
         kind = step["type"]
-        if kind == "visual_wait":
+        if kind in ("visual_wait", "visual_assert"):
             return self._execute_visual_wait(step, world, stop_event)
         if kind == "visual_click":
             region = self._select_region(world, step)
@@ -573,6 +795,21 @@ class VisualSkillManager:
             self.publish(payload)
             return {"emitted": True}
         raise _SkillFailure("unsupported_step", "unsupported visual skill step: %s" % kind)
+
+    def receipts(self, run_id=None):
+        with self.lock:
+            if run_id is not None:
+                item = next(
+                    (receipt for receipt in self.receipts_store if receipt["run_id"] == run_id),
+                    None,
+                )
+                if item is None:
+                    raise ValueError("visual skill receipt not found: %s" % run_id)
+                return copy.deepcopy(item)
+            return {
+                "count": len(self.receipts_store),
+                "receipts": [copy.deepcopy(item) for item in self.receipts_store],
+            }
 
     def status(self, run_id=None):
         with self.lock:

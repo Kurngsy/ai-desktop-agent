@@ -151,6 +151,11 @@ class VisualSkillManagerTests(unittest.TestCase):
                     "type": "action",
                     "params": {"op": "key", "combo": "enter"},
                 },
+                {
+                    "type": "visual_assert",
+                    "condition": {"stable": {"for_ms": 300}},
+                    "timeout_s": 5.0,
+                },
                 {"type": "sleep", "seconds": 0.01},
                 {"type": "emit", "payload": {"sequence": "finished"}},
             ],
@@ -166,7 +171,7 @@ class VisualSkillManagerTests(unittest.TestCase):
         self.assertTrue(self.wait_for(lambda: self.manager.status(run["run_id"])["status"] == "completed"))
 
         finished = self.manager.status(run["run_id"])
-        self.assertEqual(finished["step_count"], 6)
+        self.assertEqual(finished["step_count"], 7)
         self.assertEqual(self.world.wait_calls[0]["changed"]["since_rev"], 42)
         click = self.actions[0][0]
         self.assertEqual(click["op"], "click")
@@ -181,7 +186,13 @@ class VisualSkillManagerTests(unittest.TestCase):
         self.assertEqual(self.world.annotations[0]["label"], "submitted")
         events = [event for event in self.events if event.get("type") == "visual_skill_run"]
         self.assertEqual(events[-1]["state"], "completed")
-        self.assertEqual(definition["step_count"], 6)
+        self.assertEqual(definition["step_count"], 7)
+        self.assertEqual(finished["verification"]["status"], "confirmed")
+        self.assertEqual(finished["verification"]["level"], 3)
+        self.assertEqual(finished["verification"]["inputs_executed"], 2)
+        self.assertEqual(finished["verification"]["clean_inputs"], 2)
+        self.assertEqual(finished["verification"]["postcondition"]["step_index"], 4)
+        self.assertEqual(len(finished["receipt"]["sha256"]), 64)
 
     def test_definition_persists_and_is_restored(self):
         self.manager.define(self.definition())
@@ -224,7 +235,10 @@ class VisualSkillManagerTests(unittest.TestCase):
         }
         self.manager.define({
             "name": "single-action",
-            "steps": [{"type": "action", "params": {"op": "key", "combo": "esc"}}],
+            "steps": [
+                {"type": "action", "params": {"op": "key", "combo": "esc"}},
+                {"type": "visual_assert", "condition": {"stable": {"for_ms": 100}}},
+            ],
         })
         run = self.manager.run("single-action")
         self.assertTrue(self.wait_for(lambda: self.manager.status(run["run_id"])["status"] == "failed"))
@@ -257,6 +271,7 @@ class VisualSkillManagerTests(unittest.TestCase):
             "steps": [
                 {"type": "visual_wait", "condition": {"scene_rev": {"gte": 42}}, "timeout_s": 5},
                 {"type": "action", "params": {"op": "key", "combo": "esc"}},
+                {"type": "visual_assert", "condition": {"stable": {"for_ms": 100}}},
             ],
         })
         self.world.condition_gate = threading.Event()
@@ -276,11 +291,47 @@ class VisualSkillManagerTests(unittest.TestCase):
             {"name": "too-many", "steps": [{"type": "sleep", "seconds": 0.01}] * 33},
             {"name": "bad-click", "steps": [{"type": "visual_click"}]},
             {"name": "bad-wait", "steps": [{"type": "visual_wait", "condition": {"invented": {}}}]},
+            {"name": "missing-postcondition", "steps": [{"type": "action", "params": {"op": "key", "combo": "esc"}}]},
+            {
+                "name": "assert-before-last-input",
+                "steps": [
+                    {"type": "visual_assert", "condition": {"stable": {"for_ms": 100}}},
+                    {"type": "action", "params": {"op": "key", "combo": "esc"}},
+                ],
+            },
         ]
         for definition in invalid:
             with self.subTest(name=definition["name"]):
                 with self.assertRaises(ValueError):
                     self.manager.define(definition)
+
+    def test_fire_and_forget_override_runs_but_evidence_stays_unverified(self):
+        self.manager.define({
+            "name": "best-effort",
+            "require_confirmation": False,
+            "steps": [{"type": "action", "params": {"op": "key", "combo": "esc"}}],
+        })
+        run = self.manager.run("best-effort")
+        self.assertTrue(self.wait_for(lambda: self.manager.status(run["run_id"])["status"] == "completed"))
+
+        finished = self.manager.status(run["run_id"])
+        self.assertEqual(finished["verification"]["status"], "unverified")
+        self.assertEqual(finished["verification"]["level"], 2)
+        self.assertIn("postcondition_missing_after_last_input", finished["verification"]["basis"])
+
+    def test_receipts_are_hashed_and_survive_manager_restart(self):
+        self.manager.define(self.definition())
+        run = self.manager.run("publish-form", bindings={"window_hwnd": 1234})
+        self.assertTrue(self.wait_for(lambda: self.manager.status(run["run_id"])["status"] == "completed"))
+        finished = self.manager.status(run["run_id"])
+        self.manager.shutdown()
+        self.manager = self.make_manager()
+        receipts = self.manager.receipts()
+
+        self.assertEqual(receipts["count"], 1)
+        self.assertEqual(receipts["receipts"][0]["run_id"], run["run_id"])
+        self.assertEqual(receipts["receipts"][0]["verification"]["status"], "confirmed")
+        self.assertEqual(receipts["receipts"][0]["sha256"], finished["receipt"]["sha256"])
 
 
 if __name__ == "__main__":
