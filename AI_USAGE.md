@@ -691,7 +691,7 @@ Watcher 只证明像素变/没变，UIA 只证明当前暴露的结构；二者�
 窗口绑定会先解析出稳定 `hwnd`，之后窗口标题改变仍跟随同一窗口；显式 `region` 使用屏幕绝对坐标。视觉世界默认不启动，使用结束后或新任务开始时可停止。
 
 ```json
-{"method":"visual_start","params":{"window_hwnd":2689920,"interval_s":0.2,"analysis_width":480,"history":240}}
+{"method":"visual_start","params":{"window_hwnd":2689920,"interval_s":0.2,"idle_interval_s":1.0,"analysis_width":480,"history":240}}
 {"method":"visual_status","params":{}}
 {"method":"visual_stop","params":{}}
 ```
@@ -699,10 +699,12 @@ Watcher 只证明像素变/没变，UIA 只证明当前暴露的结构；二者�
 也可绑定固定区域：
 
 ```json
-{"method":"visual_start","params":{"region":[1280,0,1280,1380],"interval_s":0.2}}
+{"method":"visual_start","params":{"region":[1280,0,1280,1380],"interval_s":0.2,"idle_interval_s":1.0}}
 ```
 
-每个采样递增 `scene_rev`。场景记录稳定状态、稳定时长、全局运动、亮度、边缘密度、平均颜色、变化区域、候选区域和前景信息。后台采样默认 0.20 秒，允许 0.05–5.0 秒；分析缩略图默认宽 480。
+每个采样递增 `scene_rev`。场景记录稳定状态、稳定时长、全局运动、亮度、边缘密度、平均颜色、变化区域、候选区域和前景信息。`interval_s` 默认 0.20 秒，允许 0.05–5.0 秒；`idle_interval_s` 默认 1.0 秒，允许不低于 `interval_s` 且不超过 30 秒；分析缩略图默认宽 480。
+
+后台视觉线程是可让出的低优先级工作。真实输入、排队或运行中的动作，以及非 `events/visual_wait` RPC 执行期间不启动新采样；没有活跃 watcher 且连续画面不变时，采样间隔从 `interval_s` 逐级翻倍直到 `idle_interval_s`。一旦出现变化或注册活跃 watcher，立即恢复基础间隔。`visual_status.visual_world` 的 `idle_streak`、`last_delay_s`、`yield_count` 和 `interactive_yield_enabled` 可用于核对实际调度。
 
 ### 观察接口
 

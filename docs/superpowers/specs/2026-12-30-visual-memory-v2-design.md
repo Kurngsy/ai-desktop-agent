@@ -25,6 +25,8 @@ The existing input, window, UIA, stage, draft and interference systems stay inta
 
 `desktop_agent/visual_world.py` contains a dependency-injected `VisualWorld` service and pure analysis functions. The service accepts a capture callback and an event publisher, which makes its tracking, memory and condition behaviour testable without a physical desktop. The daemon supplies the real camera callback.
 
+The optional visual thread must never take priority over interactive work. Daemon RPCs other than the background-dependent `events` and `visual_wait` paths pause new visual sampling; real input and queued/running actions do the same. An active watcher keeps the configured base interval, while an unchanged scene with no active watcher backs off geometrically to `idle_interval_s`.
+
 The daemon owns one optional `VisualWorld`. It is not started by default. `visual_start` binds it to a window or explicit screen region and starts one adaptive background thread. That thread captures at the configured interval, analyses a downscaled copy, updates the current scene, evaluates registered conditions and publishes events to the existing `EventBus`. The most recent native-resolution frame is retained only in memory for on-demand inspection.
 
 ### Scene model

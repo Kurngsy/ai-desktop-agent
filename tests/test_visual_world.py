@@ -646,6 +646,38 @@ class VisualWorldLifecycleTests(unittest.TestCase):
         finally:
             world.stop()
 
+    def test_background_thread_yields_while_interactive_work_needs_the_daemon(self):
+        attempts = []
+        allowed = [False]
+
+        def capture():
+            attempts.append(time.monotonic())
+            return solid(160, 100, (0, 0, 0)), {}
+
+        world = VisualWorld(capture, should_yield=lambda: not allowed[0])
+        world.configure({"interval_s": 0.05, "analysis_width": 160, "stable_ms": 0})
+        world.start()
+        try:
+            time.sleep(0.16)
+            while_yielding = len(attempts)
+            allowed[0] = True
+            self.assertTrue(self.wait_until(lambda: len(attempts) >= while_yielding + 1))
+        finally:
+            world.stop()
+
+        self.assertEqual(while_yielding, 0)
+        self.assertGreaterEqual(world.status()["yield_count"], 1)
+
+    def test_idle_backoff_is_bounded_and_watchers_keep_the_base_interval(self):
+        world = VisualWorld(FakeCapture([solid(160, 100, (0, 0, 0))]))
+        world.configure({"interval_s": 0.10, "idle_interval_s": 0.80})
+
+        self.assertAlmostEqual(world._next_run_delay(0.10, 0.80, 0, 0, False, False), 0.10)
+        self.assertAlmostEqual(world._next_run_delay(0.10, 0.80, 0, 1, False, False), 0.20)
+        self.assertAlmostEqual(world._next_run_delay(0.10, 0.80, 0, 9, False, False), 0.80)
+        self.assertAlmostEqual(world._next_run_delay(0.10, 0.80, 0, 9, True, False), 0.10)
+        self.assertAlmostEqual(world._next_run_delay(0.10, 0.80, 0, 9, False, True), 0.10)
+
 
 if __name__ == "__main__":
     unittest.main()

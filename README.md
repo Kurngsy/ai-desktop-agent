@@ -81,7 +81,7 @@ $p | & F:\python38\python.exe -B agent.py snapshot --stdin
 `visual_start` 可以把一个窗口或屏幕区域设为常驻视觉世界。后台线程保存低分辨率场景历史、持续帧差异、运动、稳定时长、边缘、亮度和颜色测量，并给可追踪区域分配临时的 `V<n>` 编号。它不会生成“登录成功”“下载完成”等业务结论，也不会调用 VLM、OCR、对象检测器或网络推理；这些含义由调用它的 AI 自己判断并可用 `visual_annotate` 写回。
 
 ```powershell
-& F:\python38\python.exe -B agent.py visual_start '{"window_title_contains":"记事本","interval_s":0.2}'
+& F:\python38\python.exe -B agent.py visual_start '{"window_title_contains":"记事本","interval_s":0.2,"idle_interval_s":1.0}'
 & F:\python38\python.exe -B agent.py visual_brief '{"max_regions":12}'
 & F:\python38\python.exe -B agent.py visual_inspect '{"region_id":"V3","max_width":720}'
 ```

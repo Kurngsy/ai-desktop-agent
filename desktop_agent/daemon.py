@@ -1902,6 +1902,7 @@ class AgentDaemon:
         self.input_state_lock = threading.RLock()
         self.input_active_count = 0
         self.request_active_count = 0
+        self.visual_background_keepalive_count = 0
         self.last_agent_input_end = 0.0
         self.stage_lock = threading.RLock()
         self.stage_config = {
@@ -2296,10 +2297,22 @@ class AgentDaemon:
             return {"ok": False, "error": "context not found", "id": context_id}
         return {"ok": True, "context": self._public_context(record)}
 
+    def _visual_world_should_yield(self):
+        """Give real input and queued actions priority over optional perception."""
+        with self.input_state_lock:
+            if self.input_active_count > 0:
+                return True
+            if self.request_active_count > self.visual_background_keepalive_count:
+                return True
+        with self.jobs_lock:
+            if any(job.get("status") in ("queued", "running") for job in self.jobs.values()):
+                return True
+        return False
+
     def _create_visual_world(self, config):
         world_config = {}
         for key in (
-            "interval_s", "analysis_width", "stable_ms", "history",
+            "interval_s", "idle_interval_s", "analysis_width", "stable_ms", "history",
             "max_regions", "max_watchers",
         ):
             if key in config:
@@ -2307,6 +2320,7 @@ class AgentDaemon:
         world = VisualWorld(
             capture=lambda: self._capture_visual_frame(config),
             publish=self.events.publish,
+            should_yield=self._visual_world_should_yield,
         )
         world.configure(world_config)
         return world
@@ -2406,7 +2420,7 @@ class AgentDaemon:
             config.pop("pid", None)
             config["target_initial"] = initial
         for key in (
-            "interval_s", "analysis_width", "stable_ms", "history",
+            "interval_s", "idle_interval_s", "analysis_width", "stable_ms", "history",
             "max_regions", "max_watchers",
         ):
             if key in params:
@@ -2535,10 +2549,14 @@ class AgentDaemon:
         expression = params.get("expr", params.get("condition"))
         if expression is None:
             raise ValueError("visual_wait requires expr")
-        result = self._require_visual_world().wait_condition(
-            expression,
-            timeout_s=float(params.get("timeout_s", params.get("timeout", 10.0))),
-        )
+        self._begin_visual_background_keepalive()
+        try:
+            result = self._require_visual_world().wait_condition(
+                expression,
+                timeout_s=float(params.get("timeout_s", params.get("timeout", 10.0))),
+            )
+        finally:
+            self._end_visual_background_keepalive()
         return {"ok": True, **result}
 
     def visual_clear(self, params):
@@ -2611,6 +2629,16 @@ class AgentDaemon:
     def end_request_activity(self):
         with self.input_state_lock:
             self.request_active_count = max(0, self.request_active_count - 1)
+
+    def _begin_visual_background_keepalive(self):
+        with self.input_state_lock:
+            self.visual_background_keepalive_count += 1
+
+    def _end_visual_background_keepalive(self):
+        with self.input_state_lock:
+            self.visual_background_keepalive_count = max(
+                0, self.visual_background_keepalive_count - 1
+            )
 
     def draft_monitor_should_poll_fast(self):
         with self.input_state_lock:
@@ -4321,11 +4349,15 @@ class AgentDaemon:
         if method == "wait_watch":
             return self.wait_watch(params)
         if method == "events":
-            items, cursor = self.events.read(
-                since=int(params.get("since", 0)),
-                timeout=float(params.get("timeout", 0.0)),
-                limit=int(params.get("limit", 500)),
-            )
+            self._begin_visual_background_keepalive()
+            try:
+                items, cursor = self.events.read(
+                    since=int(params.get("since", 0)),
+                    timeout=float(params.get("timeout", 0.0)),
+                    limit=int(params.get("limit", 500)),
+                )
+            finally:
+                self._end_visual_background_keepalive()
             draft_revisions = [
                 int(item.get("revision", 0))
                 for item in items

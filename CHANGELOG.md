@@ -19,6 +19,10 @@
   `visual_watch_stop`, `visual_wait` and `visual_clear`.
 - Visual worlds are opt-in and stop with daemon shutdown. Existing input,
   window, UIA, draft, stage, watcher and screenshot behaviour remains intact.
+- The resident visual thread now runs below normal priority, yields while
+  interactive RPCs or queued/running actions need the daemon, and backs off
+  geometrically on unchanged scenes up to `idle_interval_s`. Active watchers
+  keep the base interval, and `events`/`visual_wait` retain background sampling.
 
 ## Unreleased
 

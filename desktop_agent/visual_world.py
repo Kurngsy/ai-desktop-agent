@@ -7,9 +7,11 @@ not use a vision-language model, OCR, object detection or any network service.
 import base64
 import collections
 import copy
+import ctypes
 import io
 import json
 import math
+import os
 import threading
 import time
 
@@ -26,8 +28,10 @@ STRONG_MOTION_THRESHOLD = 0.015
 PROPOSAL_MOTION_THRESHOLD = 0.004
 MAX_PROPOSALS = 16
 DEFAULT_INTERVAL_S = 0.20
+DEFAULT_IDLE_INTERVAL_S = 1.0
 MIN_INTERVAL_S = 0.05
 MAX_INTERVAL_S = 5.0
+MAX_IDLE_INTERVAL_S = 30.0
 DEFAULT_HISTORY = 240
 MAX_HISTORY = 2000
 DEFAULT_MAX_REGIONS = 12
@@ -752,13 +756,16 @@ def _measure_local_box(frame, bbox, previous_frame=None):
 class VisualWorld:
     """Resident memory, annotations and asynchronous neutral conditions."""
 
-    def __init__(self, capture, publish=None, now_ms=None, monotonic=None):
+    def __init__(self, capture, publish=None, now_ms=None, monotonic=None, should_yield=None):
         if not callable(capture):
             raise ValueError("capture must be callable")
+        if should_yield is not None and not callable(should_yield):
+            raise ValueError("should_yield must be callable")
         self.capture = capture
         self.publish = publish or (lambda event: None)
         self.now_ms = now_ms or (lambda: time.time() * 1000.0)
         self.monotonic = monotonic or time.monotonic
+        self.should_yield = should_yield
         self.lock = threading.RLock()
         self.condition = threading.Condition(self.lock)
         self._sample_lock = threading.Lock()
@@ -767,8 +774,12 @@ class VisualWorld:
         self.running = False
         self.started_ms = None
         self.stopped_ms = None
+        self.yield_count = 0
+        self.idle_streak = 0
+        self.last_delay_s = DEFAULT_INTERVAL_S
         self.config = {
             "interval_s": DEFAULT_INTERVAL_S,
+            "idle_interval_s": DEFAULT_IDLE_INTERVAL_S,
             "analysis_width": DEFAULT_ANALYSIS_WIDTH,
             "stable_ms": DEFAULT_STABLE_MS,
             "history": DEFAULT_HISTORY,
@@ -796,6 +807,8 @@ class VisualWorld:
         self.failure_count = 0
         self.last_error = None
         self.last_capture_monotonic = None
+        self.idle_streak = 0
+        self.last_delay_s = float(self.config["interval_s"])
         self.world_id = "visual-%d" % int(time.time() * 1000)
 
     def configure(self, config=None):
@@ -812,6 +825,18 @@ class VisualWorld:
             interval = float(updated["interval_s"])
             if not math.isfinite(interval) or interval < MIN_INTERVAL_S or interval > MAX_INTERVAL_S:
                 raise ValueError("interval_s must be between %.2f and %.2f" % (MIN_INTERVAL_S, MAX_INTERVAL_S))
+            if "idle_interval_s" in values:
+                idle_interval = float(updated["idle_interval_s"])
+            else:
+                idle_interval = max(float(updated.get("idle_interval_s", DEFAULT_IDLE_INTERVAL_S)), interval)
+            if (
+                not math.isfinite(idle_interval)
+                or idle_interval < interval
+                or idle_interval > MAX_IDLE_INTERVAL_S
+            ):
+                raise ValueError(
+                    "idle_interval_s must be between interval_s and %.1f" % MAX_IDLE_INTERVAL_S
+                )
             analysis_width = int(updated["analysis_width"])
             if analysis_width < 64 or analysis_width > 960:
                 raise ValueError("analysis_width must be between 64 and 960")
@@ -828,6 +853,7 @@ class VisualWorld:
                 raise ValueError("max_watchers must be between 1 and %d" % DEFAULT_MAX_WATCHERS)
             updated.update({
                 "interval_s": interval,
+                "idle_interval_s": idle_interval,
                 "analysis_width": analysis_width,
                 "stable_ms": stable_ms,
                 "history": history,
@@ -863,17 +889,68 @@ class VisualWorld:
             self.stopped_ms = float(self.now_ms())
             return self.status()
 
+    @staticmethod
+    def _lower_current_thread_priority():
+        """Keep optional perception below interactive RPC worker threads."""
+        if os.name != "nt":
+            return False
+        try:
+            kernel32 = ctypes.windll.kernel32
+            kernel32.GetCurrentThread.restype = ctypes.c_void_p
+            handle = kernel32.GetCurrentThread()
+            kernel32.SetThreadPriority.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            kernel32.SetThreadPriority.restype = ctypes.c_int
+            return bool(kernel32.SetThreadPriority(handle, -1))  # THREAD_PRIORITY_BELOW_NORMAL
+        except Exception:
+            return False
+
+    @staticmethod
+    def _next_run_delay(base, idle_interval, failures, idle_streak, has_watchers, changed):
+        base = float(base)
+        idle_interval = float(idle_interval)
+        if failures:
+            return min(5.0, base * (2 ** min(5, max(0, int(failures) - 1))))
+        if has_watchers or changed or idle_streak <= 0:
+            return base
+        return min(idle_interval, max(base, base * (2 ** min(8, int(idle_streak)))))
+
     def _run(self):
+        self._lower_current_thread_priority()
         while not self.stop_event.is_set():
+            if self.should_yield is not None:
+                try:
+                    yielding = bool(self.should_yield())
+                except Exception:
+                    yielding = False
+                if yielding:
+                    with self.lock:
+                        self.yield_count += 1
+                        base = float(self.config["interval_s"])
+                    self.stop_event.wait(min(0.05, max(0.01, base)))
+                    continue
             started = self.monotonic()
+            scene = None
             try:
-                self.sample_once()
+                scene = self.sample_once()
             except Exception:
                 pass
             with self.lock:
                 failures = self.failure_count
                 base = float(self.config["interval_s"])
-            delay = min(5.0, base * (2 ** min(5, max(0, failures - 1)))) if failures else base
+                idle_interval = float(self.config["idle_interval_s"])
+                has_watchers = any(watch["status"] == "active" for watch in self.watches.values())
+            changed = bool(scene and (scene.get("changes") or scene.get("motion", {}).get("changed_ratio", 0.0) > 0.0))
+            with self.lock:
+                if failures or changed:
+                    self.idle_streak = 0
+                else:
+                    self.idle_streak += 1
+                streak = self.idle_streak
+            delay = self._next_run_delay(
+                base, idle_interval, failures, streak, has_watchers, changed
+            )
+            with self.lock:
+                self.last_delay_s = delay
             elapsed = self.monotonic() - started
             self.stop_event.wait(max(0.01, delay - elapsed))
         with self.lock:
@@ -1450,6 +1527,10 @@ class VisualWorld:
                 "annotations": len(self.annotations),
                 "active_watchers": active,
                 "max_watchers": int(self.config["max_watchers"]),
+                "idle_streak": self.idle_streak,
+                "last_delay_s": round(float(self.last_delay_s), 3),
+                "yield_count": self.yield_count,
+                "interactive_yield_enabled": self.should_yield is not None,
                 "config": dict(self.config),
                 "started_ms": self.started_ms,
                 "stopped_ms": self.stopped_ms,

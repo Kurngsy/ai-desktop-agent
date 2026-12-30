@@ -207,6 +207,32 @@ class VisualDaemonTests(unittest.TestCase):
         self.assertTrue(meta["target_topmost_at_center"])
         capture.assert_called_once()
 
+    def test_visual_world_yield_gate_tracks_pending_or_running_actions(self):
+        self.assertFalse(self.daemon._visual_world_should_yield())
+        with self.daemon.jobs_lock:
+            self.daemon.jobs["job-test"] = {"status": "running"}
+        self.assertTrue(self.daemon._visual_world_should_yield())
+        with self.daemon.jobs_lock:
+            self.daemon.jobs["job-test"]["status"] = "done"
+        self.assertFalse(self.daemon._visual_world_should_yield())
+        self.daemon.begin_agent_input()
+        try:
+            self.assertTrue(self.daemon._visual_world_should_yield())
+        finally:
+            self.daemon.end_agent_input()
+        self.daemon.begin_request_activity()
+        try:
+            self.assertTrue(self.daemon._visual_world_should_yield())
+            self.daemon._begin_visual_background_keepalive()
+            try:
+                self.assertFalse(self.daemon._visual_world_should_yield())
+            finally:
+                self.daemon._end_visual_background_keepalive()
+            self.assertTrue(self.daemon._visual_world_should_yield())
+        finally:
+            self.daemon.end_request_activity()
+        self.assertFalse(self.daemon._visual_world_should_yield())
+
 
 if __name__ == "__main__":
     unittest.main()
