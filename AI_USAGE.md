@@ -713,6 +713,7 @@ Watcher 只证明像素变/没变，UIA 只证明当前暴露的结构；二者�
 ```
 
 它返回 `scene_rev/captured_ms/stable/stable_for_ms/motion/metrics/changes/regions`。候选区域只有 `V<n>` 临时编号、屏幕坐标和原始测量，没有“按钮”“错误框”等标签。小计时器、闪烁光标或局部 HUD 更新可能增加运动量或局部修订，但不会仅因像素绝对不变才允许稳定。
+全局 `stable` 与局部 `changed` 是独立事实：一条细线等小面积变化可以保持整场景稳定，同时推进 `last_change_rev`、所属区域的 `last_changed_rev` 并触发 `changed` 条件。细变化按分析网格聚合检测，不再被缩略图平均成零。
 
 需要注视局部时调用 `visual_inspect`。它从当前原生分辨率帧在内存中裁剪，不写文件：
 

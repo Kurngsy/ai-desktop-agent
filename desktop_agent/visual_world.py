@@ -21,6 +21,9 @@ DEFAULT_ANALYSIS_WIDTH = 480
 DEFAULT_STABLE_MS = 250.0
 EDGE_THRESHOLD = 24.0
 CHANGE_THRESHOLD = 18.0
+CHANGE_CELL_THRESHOLD = 0.004
+STRONG_MOTION_THRESHOLD = 0.015
+PROPOSAL_MOTION_THRESHOLD = 0.004
 MAX_PROPOSALS = 16
 DEFAULT_INTERVAL_S = 0.20
 MIN_INTERVAL_S = 0.05
@@ -156,7 +159,7 @@ def _analyze_arrays(frame, previous, source_width, source_height, grid):
                 x0 = int(math.floor(col * width / float(grid_width)))
                 x1 = int(math.ceil((col + 1) * width / float(grid_width)))
                 motion_map[row, col] = float(pixel_delta[y0:y1, x0:x1].mean()) / 255.0
-        active_blocks = motion_map >= 0.015
+        active_blocks = motion_map >= STRONG_MOTION_THRESHOLD
         motion["active_ratio"] = round(float(active_blocks.mean()), 6)
         for cells in _components(changed_mask_blocks(motion_map, grid_width, grid_height)):
             min_x = min(cell[0] for cell in cells)
@@ -199,7 +202,7 @@ def _analyze_arrays(frame, previous, source_width, source_height, grid):
             colour_distance_map[row, col] = float(np.linalg.norm(block_rgb - global_rgb))
     edge_baseline = max(0.035, float(np.median(edge_density_map)) + 0.02)
     interesting = (
-        (motion_map >= 0.01)
+        (motion_map >= PROPOSAL_MOTION_THRESHOLD)
         | (edge_density_map >= edge_baseline)
         | (colour_distance_map >= 24.0)
     )
@@ -267,7 +270,7 @@ def _analyze_arrays(frame, previous, source_width, source_height, grid):
 
 
 def changed_mask_blocks(motion_map, grid_width, grid_height):
-    return motion_map >= 0.015
+    return motion_map >= CHANGE_CELL_THRESHOLD
 
 
 def analyze_frame(frame, previous=None, analysis_width=DEFAULT_ANALYSIS_WIDTH, grid=(24, 16)):
@@ -296,6 +299,12 @@ def _iomin(first, second):
         return 0.0
     intersection = float((right - left) * (bottom - top))
     return intersection / float(min(aw * ah, bw * bh))
+
+
+def _boxes_overlap(first, second):
+    ax, ay, aw, ah = first
+    bx, by, bw, bh = second
+    return min(ax + aw, bx + bw) > max(ax, bx) and min(ay + ah, by + bh) > max(ay, by)
 
 
 def _signature_distance(first, second):
@@ -344,7 +353,7 @@ class VisualSceneTracker:
             self._stable_since_ms = float(captured_ms)
         if previous is None:
             self._last_change_rev = self.rev
-        elif not tiny_change:
+        elif not tiny_change or analysis["changes"]:
             self._last_change_rev = self.rev
         stable_for_ms = 0.0 if previous is None else max(0.0, float(captured_ms) - self._stable_since_ms)
         stable = previous is not None and stable_for_ms >= self.stable_ms and tiny_change
@@ -393,6 +402,10 @@ class VisualSceneTracker:
                 else:
                     last_changed_rev = old["last_changed_rev"]
                     region_stable_for_ms = max(0.0, float(captured_ms) - old["stable_since_ms"])
+                if any(_boxes_overlap(proposal["bbox"], change["bbox"])
+                       for change in analysis["changes"]):
+                    last_changed_rev = self.rev
+                    region_stable_for_ms = 0.0
             local_bbox = list(proposal["bbox"])
             region = {
                 "id": region_id,

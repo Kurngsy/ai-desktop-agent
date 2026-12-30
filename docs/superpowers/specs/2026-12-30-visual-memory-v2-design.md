@@ -59,6 +59,8 @@ Conditions are declarative JSON with a bounded depth and node count. Boolean nod
 
 Validation occurs before any watcher is stored. Evaluation returns `satisfied` plus a compact evidence object naming the primitive facts that matched. Conditions are evaluated after every scene update. A one-shot watcher publishes one `visual_condition` satisfied event, transitions from false to true, or a timeout event. Non-one-shot watchers re-arm after becoming false.
 
+Stability and change tracking are independent. A small but measurable local change can leave `stable` true while advancing the global and region change revisions, so a thin stroke on a large static canvas remains observable.
+
 ### Asynchronous API
 
 The persistent operations are:

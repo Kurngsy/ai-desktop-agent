@@ -58,6 +58,16 @@ class FrameAnalysisTests(unittest.TestCase):
         self.assertGreaterEqual(x + width, 60)
         self.assertGreaterEqual(y + height, 50)
 
+    def test_thin_single_pixel_stroke_survives_high_resolution_downsampling(self):
+        before = solid(1280, 800, (255, 255, 255))
+        after = before.copy()
+        after[400, 500:530] = 0
+
+        result = analyze_frame(after, previous=before, analysis_width=480)
+
+        self.assertTrue(result["changes"])
+        self.assertGreater(result["motion"]["changed_ratio"], 0.0)
+
 
 class SceneTrackerTests(unittest.TestCase):
     def test_identical_frames_become_stable_after_requested_duration(self):
@@ -97,6 +107,20 @@ class SceneTrackerTests(unittest.TestCase):
         self.assertTrue(ready["stable"])
         self.assertFalse(changed["stable"])
         self.assertEqual(changed["stable_for_ms"], 0.0)
+
+    def test_thin_local_change_advances_change_revision_without_breaking_scene_stability(self):
+        tracker = VisualSceneTracker(stable_ms=250.0, analysis_width=480)
+        before = solid(1280, 800, (255, 255, 255))
+        after = before.copy()
+        after[400, 500:530] = 0
+
+        first = tracker.update(before, captured_ms=0.0)
+        second = tracker.update(after, captured_ms=300.0)
+
+        self.assertTrue(second["stable"])
+        self.assertEqual(first["last_change_rev"], 1)
+        self.assertEqual(second["last_change_rev"], 2)
+        self.assertTrue(any(region["last_changed_rev"] == 2 for region in second["regions"]))
 
     def test_slightly_moved_region_keeps_identity_but_far_jump_does_not(self):
         tracker = VisualSceneTracker(stable_ms=250.0)
