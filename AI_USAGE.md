@@ -4,7 +4,7 @@
 
 ## 1. 启动与调用
 
-仓库目录：`F:\cc\ai-desktop-agent-v2`。
+仓库目录：`F:\cc\ai-desktop-agent`。
 
 ```powershell
 F:\python38\python.exe -B agent.py status

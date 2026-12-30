@@ -8,7 +8,7 @@
 ## 启动与停止
 
 ```powershell
-cd F:\cc\ai-desktop-agent-v2
+cd F:\cc\ai-desktop-agent
 
 F:\python38\python.exe -B agent.py start
 F:\python38\python.exe -B agent.py status
