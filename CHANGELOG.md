@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.9.0 - 2026-12-30
+
+- Enabled low-overhead Visual Autopilot by default. When the resident workspace
+  follower selects a right-half target, the daemon automatically binds a visual
+  world using 0.5s active / 2.0s idle sampling and 256px analysis width.
+- Autopilot follows target switches, pauses when a fullscreen target needs the
+  bottom-left topmost overlay, and never replaces a manually started visual
+  world.
+- `snapshot` now embeds a compact `visual_context` automatically: scene age,
+  stability, motion, changes, annotations and up to four focused regions. AI no
+  longer needs to know or call the visual RPC surface to receive basic visual
+  memory context.
+- `status` now reports `visual_autopilot` and compact `visual_context`;
+  `configure_visual_autopilot` and `visual_autopilot_status` expose opt-out,
+  timing, analysis width, history and fullscreen policy. Settings persist in
+  `runtime/visual_autopilot.json`.
+
 ## 0.8.0 - 2026-12-30
 
 - Enforced evidence grades in the local skill runtime. Definitions containing

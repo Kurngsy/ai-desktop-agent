@@ -4,7 +4,7 @@
   "direction": "codex-prism-owns-ui-and-lifecycle",
   "desktopAgent": {
     "name": "ai-desktop-agent",
-    "versionRange": ">=0.8.0 <1.0.0",
+    "versionRange": ">=0.9.0 <1.0.0",
     "apiVersion": 1,
     "documentation": "AI_USAGE.md"
   },

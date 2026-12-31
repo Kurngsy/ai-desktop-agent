@@ -48,6 +48,26 @@ snapshot wait_ready   # 转场后的最终画面
 
 长期使用时启动 `configure_workspace_follower`，之后切换右侧应用不需要每轮手写窗口排布。
 
+## 3.1 默认 Visual Autopilot
+
+0.9.0 起默认启用低开销视觉自动服务。`workspace_follower` 稳定选中右侧窗口后，daemon 自动绑定一个视觉世界，默认 `interval_s:0.5`、`idle_interval_s:2.0`、`analysis_width:256`、`history:120`。目标切换时自动重绑；进入全屏小窗覆盖模式时自动暂停；手工调用 `visual_start` 后由手工世界接管，Autopilot 不会覆盖。
+
+常规 AI 无需显式调用任何 `visual_*`：
+
+- `snapshot.visual_context` 自动包含 scene revision、年龄、是否 stale、稳定性、运动分数、变化数、标注数、历史帧数，以及最多 4 个焦点区域（ID、归一化框、AI 标注、原因和优先级）。
+- `status.visual_context` 提供同样摘要；`status.visual_autopilot` 提供开关、当前 owner、绑定目标和运行状态。
+- 只有需要裁剪图、精确差异、时间拼图、地图或异步条件时才继续调用对应视觉 RPC。
+
+配置持久化到 `runtime/visual_autopilot.json`：
+
+```json
+{"method":"configure_visual_autopilot","params":{"enabled":false}}
+{"method":"configure_visual_autopilot","params":{"interval_s":0.5,"idle_interval_s":2.0}}
+{"method":"visual_autopilot_status","params":{}}
+```
+
+Autopilot 不写截图、不调用模型，并沿用视觉线程的交互让出、动作让出、低优先级、空闲退避和内存上限。
+
 ## 4. 窗口与工作区编排
 
 ### 4.1 `prepare_window`
@@ -350,7 +370,7 @@ batch 最后步骤应有 `expect`。支持 `$eq/$ne/$exists/$in/$contains/$gt/$g
 | 输入 | `action,act,wait,batch` |
 | 草稿 | `configure_draft_monitor,draft_status,wait_draft,acknowledge_draft` |
 | Watcher | `watch_start,watch_reference,watch_verify,watch_status,watch_stop,wait_watch,events` |
-| 视觉 | `visual_start,visual_stop,visual_status,visual_brief,visual_inspect,visual_diff,visual_annotate,visual_unannotate,visual_watch_when,visual_watch_status,visual_watch_stop,visual_wait,visual_clear,visual_focus,visual_timeline,visual_keyframe,visual_contact_sheet` |
+| 视觉 | `visual_start,visual_stop,visual_status,visual_brief,visual_inspect,visual_diff,visual_annotate,visual_unannotate,visual_watch_when,visual_watch_status,visual_watch_stop,visual_wait,visual_clear,visual_focus,visual_timeline,visual_keyframe,visual_contact_sheet,configure_visual_autopilot,visual_autopilot_status` |
 | 视觉地图 | `visual_map_save,visual_map_load,visual_map_list,visual_map_get,visual_map_delete` |
 | 视觉技能 | `visual_skill_define,visual_skill_list,visual_skill_get,visual_skill_delete,visual_skill_run,visual_skill_status,visual_skill_stop,visual_skill_receipts` |
 | 视觉反射 | `visual_reflex_define,visual_reflex_list,visual_reflex_get,visual_reflex_delete,visual_reflex_enable,visual_reflex_disable,visual_reflex_status` |

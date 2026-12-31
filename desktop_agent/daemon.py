@@ -128,7 +128,7 @@ BASE.user32.SetWindowPlacement.restype = wintypes.BOOL
 
 DEFAULT_PORT = 17832
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 WINDOW_HINT_LIMIT = 20
 MAX_FINGERPRINT_CELLS = 4096
 MAX_RETAINED_FINISHED_JOBS = 500
@@ -140,6 +140,18 @@ MIN_WATCHER_TTL_S = 0.05
 MAX_WATCHER_TTL_S = 86400.0
 DEFAULT_DRAFT_IDLE_INTERVAL_S = 1.0
 MAX_DRAFT_IDLE_INTERVAL_S = 60.0
+DEFAULT_VISUAL_AUTOPILOT_CONFIG = {
+    "enabled": True,
+    "interval_s": 0.5,
+    "idle_interval_s": 2.0,
+    "analysis_width": 256,
+    "stable_ms": 250.0,
+    "history": 120,
+    "max_regions": 12,
+    "max_watchers": 8,
+    "pause_fullscreen": True,
+    "include_in_snapshot": True,
+}
 DRAFT_ACTIVITY_EXEMPT_METHODS = frozenset((
     "ping",
     "status",
@@ -167,6 +179,8 @@ DRAFT_ACTIVITY_EXEMPT_METHODS = frozenset((
     "visual_map_list",
     "visual_map_get",
     "visual_map_delete",
+    "configure_visual_autopilot",
+    "visual_autopilot_status",
     "visual_skill_define",
     "visual_skill_list",
     "visual_skill_get",
@@ -2052,6 +2066,8 @@ class AgentDaemon:
         self.visual_lock = threading.RLock()
         self.visual_world = None
         self.visual_config = {}
+        self.visual_world_owner = None
+        self.visual_autopilot_bound_hwnd = None
         self.visual_skill_manager = VisualSkillManager(
             world_provider=lambda: self.visual_world,
             action_call=lambda params, auto_stage=True: self.action(
@@ -2079,6 +2095,11 @@ class AgentDaemon:
             self.runtime_dir / "workspace_follower.json"
         )
         self.workspace_follower_restore_error = None
+        self.visual_autopilot_lock = threading.RLock()
+        self.visual_autopilot_config = {}
+        self.visual_autopilot_path = self.runtime_dir / "visual_autopilot.json"
+        self.visual_autopilot_last_error = None
+        self._restore_visual_autopilot()
         self._restore_draft_monitor()
         self._restore_workspace_follower()
 
@@ -2259,6 +2280,273 @@ class AgentDaemon:
         status = follower.status()
         status["restore_error"] = self.workspace_follower_restore_error
         return status
+
+    @staticmethod
+    def _normalize_visual_autopilot_config(config):
+        normalized = dict(DEFAULT_VISUAL_AUTOPILOT_CONFIG)
+        source = dict(config or {})
+        unknown = set(source) - set(normalized)
+        if unknown:
+            raise ValueError("unknown visual autopilot settings: %s" % ", ".join(sorted(unknown)))
+        normalized.update(source)
+        for key in ("enabled", "pause_fullscreen", "include_in_snapshot"):
+            if not isinstance(normalized[key], bool):
+                raise ValueError("%s must be boolean" % key)
+        interval = float(normalized["interval_s"])
+        idle = float(normalized["idle_interval_s"])
+        if not math.isfinite(interval) or interval < 0.20 or interval > 5.0:
+            raise ValueError("visual autopilot interval_s must be 0.20..5.0")
+        if not math.isfinite(idle) or idle < interval or idle > 30.0:
+            raise ValueError("visual autopilot idle_interval_s must be interval_s..30.0")
+        analysis_width = int(normalized["analysis_width"])
+        if analysis_width < 64 or analysis_width > 960:
+            raise ValueError("visual autopilot analysis_width must be 64..960")
+        stable_ms = float(normalized["stable_ms"])
+        if not math.isfinite(stable_ms) or stable_ms < 0 or stable_ms > 3600000:
+            raise ValueError("visual autopilot stable_ms must be 0..3600000")
+        history = int(normalized["history"])
+        if history < 1 or history > 2000:
+            raise ValueError("visual autopilot history must be 1..2000")
+        max_regions = int(normalized["max_regions"])
+        if max_regions < 1 or max_regions > 48:
+            raise ValueError("visual autopilot max_regions must be 1..48")
+        max_watchers = int(normalized["max_watchers"])
+        if max_watchers < 1 or max_watchers > 32:
+            raise ValueError("visual autopilot max_watchers must be 1..32")
+        return {
+            "enabled": normalized["enabled"],
+            "interval_s": interval,
+            "idle_interval_s": idle,
+            "analysis_width": analysis_width,
+            "stable_ms": stable_ms,
+            "history": history,
+            "max_regions": max_regions,
+            "max_watchers": max_watchers,
+            "pause_fullscreen": normalized["pause_fullscreen"],
+            "include_in_snapshot": normalized["include_in_snapshot"],
+        }
+
+    def _persist_visual_autopilot_config(self):
+        with self.visual_autopilot_lock:
+            config = dict(self.visual_autopilot_config)
+        temporary = self.visual_autopilot_path.with_suffix(".tmp")
+        temporary.write_text(
+            json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        os.replace(str(temporary), str(self.visual_autopilot_path))
+
+    def _restore_visual_autopilot(self):
+        config = dict(DEFAULT_VISUAL_AUTOPILOT_CONFIG)
+        if self.visual_autopilot_path.exists():
+            try:
+                stored = json.loads(self.visual_autopilot_path.read_text(encoding="utf-8"))
+                config = self._normalize_visual_autopilot_config(stored)
+            except Exception as error:
+                self.visual_autopilot_last_error = "%s: %s" % (
+                    type(error).__name__, error
+                )
+                config = dict(DEFAULT_VISUAL_AUTOPILOT_CONFIG)
+        self.visual_autopilot_config = config
+
+    def _release_autopilot_world(self, reason):
+        with self.visual_autopilot_lock:
+            with self.visual_lock:
+                owned = self.visual_world_owner == "autopilot" and self.visual_world is not None
+                target = self.visual_autopilot_bound_hwnd
+            if not owned:
+                return False
+            self.visual_reflex_manager.unbind_world()
+            self.visual_skill_manager.stop()
+            self._stop_visual_world()
+            self.events.publish({
+                "type": "visual_autopilot",
+                "state": "released",
+                "reason": reason,
+                "target_hwnd": target,
+            })
+            return True
+
+    def _autopilot_bind_target(self, target_hwnd):
+        target_hwnd = int(target_hwnd)
+        if target_hwnd <= 0:
+            return False
+        with self.visual_autopilot_lock:
+            config = dict(self.visual_autopilot_config)
+            if not config.get("enabled"):
+                return False
+            with self.visual_lock:
+                if self.visual_world_owner == "manual":
+                    return False
+                if (
+                    self.visual_world_owner == "autopilot"
+                    and self.visual_autopilot_bound_hwnd == target_hwnd
+                    and self.visual_world is not None
+                    and self.visual_world.status().get("running")
+                ):
+                    return False
+            self._release_autopilot_world("target_changed")
+            self.visual_reflex_manager.unbind_world()
+            self.visual_skill_manager.stop()
+            self._stop_visual_world()
+            world_config = {
+                "window_hwnd": target_hwnd,
+                "interval_s": config["interval_s"],
+                "idle_interval_s": config["idle_interval_s"],
+                "analysis_width": config["analysis_width"],
+                "stable_ms": config["stable_ms"],
+                "history": config["history"],
+                "max_regions": config["max_regions"],
+                "max_watchers": config["max_watchers"],
+            }
+            world = self._create_visual_world(world_config)
+            with self.visual_lock:
+                self.visual_config = dict(world_config)
+                self.visual_world = world
+                self.visual_world_owner = "autopilot"
+                self.visual_autopilot_bound_hwnd = target_hwnd
+            status = world.start()
+            self.visual_reflex_manager.bind_world(world)
+            self.visual_autopilot_last_error = None
+            self.events.publish({
+                "type": "visual_autopilot",
+                "state": "started",
+                "target_hwnd": target_hwnd,
+                "status": status,
+                "config": dict(config),
+            })
+            return True
+
+    def on_workspace_follow_result(self, result):
+        with self.visual_autopilot_lock:
+            config = dict(self.visual_autopilot_config)
+        if not config.get("enabled"):
+            return
+        mode = result.get("mode")
+        status = result.get("status")
+        target_hwnd = result.get("target_hwnd")
+        if status != "applied":
+            if config.get("pause_fullscreen"):
+                self._release_autopilot_world("workspace_%s" % status)
+            return
+        if mode == "split" and target_hwnd:
+            try:
+                self._autopilot_bind_target(int(target_hwnd))
+            except Exception as error:
+                self.visual_autopilot_last_error = "%s: %s" % (
+                    type(error).__name__, error
+                )
+            return
+        if config.get("pause_fullscreen"):
+            self._release_autopilot_world("fullscreen_overlay")
+
+    def configure_visual_autopilot(self, params):
+        params = params or {}
+        with self.visual_autopilot_lock:
+            merged = dict(self.visual_autopilot_config)
+            for key in DEFAULT_VISUAL_AUTOPILOT_CONFIG:
+                if key in params:
+                    merged[key] = params[key]
+            config = self._normalize_visual_autopilot_config(merged)
+            self.visual_autopilot_config = config
+            self._persist_visual_autopilot_config()
+            if not config["enabled"]:
+                self._release_autopilot_world("disabled")
+            else:
+                follower = self.workspace_follower_status()
+                if (
+                    follower.get("enabled")
+                    and follower.get("last_result", {}).get("mode") == "split"
+                    and follower.get("current_target_hwnd")
+                ):
+                    self._autopilot_bind_target(follower["current_target_hwnd"])
+            return {"ok": True, "visual_autopilot": self.visual_autopilot_status()}
+
+    def visual_autopilot_status(self):
+        with self.visual_autopilot_lock:
+            config = dict(self.visual_autopilot_config)
+        with self.visual_lock:
+            owner = self.visual_world_owner
+            target = self.visual_autopilot_bound_hwnd
+            world = self.visual_world
+        return {
+            "enabled": bool(config.get("enabled", False)),
+            "config": config,
+            "owner": owner,
+            "bound_target_hwnd": target,
+            "world_running": bool(world is not None and world.status().get("running")),
+            "last_error": self.visual_autopilot_last_error,
+        }
+
+    def _ensure_visual_autopilot_target(self, target_hwnd):
+        if target_hwnd is None:
+            return
+        with self.visual_autopilot_lock:
+            enabled = bool(self.visual_autopilot_config.get("enabled"))
+        if enabled:
+            try:
+                self._autopilot_bind_target(int(target_hwnd))
+            except Exception as error:
+                self.visual_autopilot_last_error = "%s: %s" % (
+                    type(error).__name__, error
+                )
+
+    def _visual_context_summary(self, window_hwnd=None):
+        with self.visual_lock:
+            world = self.visual_world
+            config = dict(self.visual_config)
+            owner = self.visual_world_owner
+        if world is None or not world.status().get("running"):
+            return None
+        if window_hwnd is not None and config.get("window_hwnd") is not None:
+            if int(config["window_hwnd"]) != int(window_hwnd):
+                return None
+        with self.visual_autopilot_lock:
+            autopilot = dict(self.visual_autopilot_config)
+        if owner == "autopilot" and not autopilot.get("include_in_snapshot", True):
+            return None
+        try:
+            focus = world.focus(max_regions=4)
+        except Exception:
+            return None
+        scene = getattr(world, "current_scene", None) or {}
+        if not scene:
+            return None
+        captured_ms = scene.get("captured_ms")
+        age_ms = None
+        if captured_ms is not None:
+            age_ms = max(0.0, round(time.time() * 1000.0 - float(captured_ms), 1))
+        compact_focus = []
+        for item in focus.get("focus_regions") or []:
+            annotation = item.get("annotation") or {}
+            compact_focus.append({
+                "id": item.get("id"),
+                "bbox_norm": item.get("bbox_norm"),
+                "label": annotation.get("label"),
+                "annotation_stale": annotation.get("stale"),
+                "reasons": item.get("reasons") or [],
+                "priority_score": item.get("priority_score"),
+            })
+        interval_ms = float(config.get("interval_s", 0.35)) * 1000.0
+        stale = bool(age_ms is not None and age_ms > max(1500.0, interval_ms * 4.0))
+        return {
+            "owner": owner,
+            "scene_rev": scene.get("rev"),
+            "captured_ms": captured_ms,
+            "scene_age_ms": age_ms,
+            "stale": stale,
+            "stable": scene.get("stable"),
+            "stable_for_ms": scene.get("stable_for_ms"),
+            "motion_score": (scene.get("motion") or {}).get("score"),
+            "change_count": len(scene.get("changes") or []),
+            "annotation_count": len(scene.get("annotations") or []),
+            "focus": compact_focus,
+            "history_frames": len(getattr(world, "scenes", {}) or {}),
+            "active_skill": bool(self.visual_skill_manager.status().get("active")),
+            "armed_reflexes": int(self.visual_reflex_manager.list().get("armed", 0)),
+            "has_image": False,
+            "source_image": "none",
+            "memory_only": True,
+        }
 
     def _restore_draft_monitor(self):
         if not self.draft_monitor_path.exists():
@@ -2717,6 +3005,8 @@ class AgentDaemon:
             world = self.visual_world
             self.visual_world = None
             self.visual_config = {}
+            self.visual_world_owner = None
+            self.visual_autopilot_bound_hwnd = None
         if world is not None:
             return world.stop()
         return None
@@ -2771,6 +3061,10 @@ class AgentDaemon:
         with self.visual_lock:
             self.visual_config = dict(config)
             self.visual_world = world
+            self.visual_world_owner = "manual"
+            self.visual_autopilot_bound_hwnd = (
+                int(config["window_hwnd"]) if config.get("window_hwnd") is not None else None
+            )
         status = world.start()
         self.visual_reflex_manager.bind_world(world)
         return {"ok": True, "visual_world": status, "config": self._public_visual_config(config)}
@@ -3694,6 +3988,7 @@ class AgentDaemon:
                 window_hwnd=params.get("window_hwnd"),
             )
             target_window = info
+            self._ensure_visual_autopilot_target(int(info["hwnd"]))
             left, top, right, bottom = [int(v) for v in info["rect"]]
             window_rect = info["rect"]
             if region is None:
@@ -3781,6 +4076,11 @@ class AgentDaemon:
         }
         if readiness is not None:
             snapshot["readiness"] = readiness
+        visual_context = self._visual_context_summary(
+            int(target_window["hwnd"]) if target_window is not None else None
+        )
+        if visual_context is not None:
+            snapshot["visual_context"] = visual_context
         if encoded is not None:
             snapshot.update({
                 "image": encoded["image"],
@@ -5369,6 +5669,8 @@ class AgentDaemon:
                 except Exception as error:
                     context_capture_error = "%s: %s" % (type(error).__name__, error)
             target_hwnd = int(resolved_info["hwnd"]) if resolved_info else None
+            if target_hwnd is not None:
+                self._ensure_visual_autopilot_target(target_hwnd)
             foreground_before_hwnd = int(BASE.user32.GetForegroundWindow() or 0)
             foreground_before_title = BASE.window_title(foreground_before_hwnd) if foreground_before_hwnd else ""
             visible_focus_click = False
@@ -5839,6 +6141,10 @@ class AgentDaemon:
             "workspace_follower": self.workspace_follower_status(),
             "context": context_state,
             "visual_world": self.visual_status()["visual_world"],
+            "visual_autopilot": self.visual_autopilot_status(),
+            "visual_context": self._visual_context_summary(
+                self.visual_autopilot_bound_hwnd
+            ),
             "visual_maps": self.visual_map_store.list(),
             "visual_skills": self.visual_skill_manager.status(),
             "visual_reflexes": self.visual_reflex_manager.status(),
@@ -5890,6 +6196,11 @@ class AgentDaemon:
                 "temporal_visual_memory": (
                     "timeline/keyframes/contact sheets come from the bounded in-memory "
                     "scene ring; expired revisions are reported rather than fabricated"
+                ),
+                "visual_autopilot": (
+                    "enabled by default with low-frequency adaptive sampling; follows "
+                    "the follower split target, pauses for fullscreen overlays, and "
+                    "never replaces a manually started visual world"
                 ),
                 "window_policy": (
                     "prepare_window resolves and binds a target, preserves a valid "
@@ -6033,6 +6344,10 @@ class AgentDaemon:
                 "ok": True,
                 "workspace_follower": self.workspace_follower_status(),
             }
+        if method == "configure_visual_autopilot":
+            return self.configure_visual_autopilot(params)
+        if method == "visual_autopilot_status":
+            return {"ok": True, "visual_autopilot": self.visual_autopilot_status()}
         if method == "draft_status":
             return self.draft_status(params)
         if method == "acknowledge_draft":

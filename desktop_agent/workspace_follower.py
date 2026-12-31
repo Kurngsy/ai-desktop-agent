@@ -141,6 +141,16 @@ class WorkspaceFollower:
             "priority": 500,
             **result,
         })
+        handler = getattr(self.daemon, "on_workspace_follow_result", None)
+        if handler is not None:
+            try:
+                handler(result)
+            except Exception as error:
+                self.daemon.events.publish({
+                    "type": "visual_autopilot_error",
+                    "message": "%s: %s" % (type(error).__name__, error),
+                    "target_hwnd": result.get("target_hwnd"),
+                })
 
     def _poll_locked(self):
         agent = self._resolve_agent()

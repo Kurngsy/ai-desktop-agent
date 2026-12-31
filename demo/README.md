@@ -14,6 +14,12 @@ then drives it entirely through the local visual tools:
    build a timeline summary plus single-image history contact sheet;
 7. close the showcase and remove all demo definitions.
 
+0.9.0 also runs Visual Autopilot by default after the explicit demo visual
+world is stopped; closing the showcase lets the follower return to its prior
+right-side application and the low-overhead automatic world follows it. The
+demo still uses an explicit world so timing and its captured history are
+deterministic.
+
 From `F:\cc\ai-desktop-agent`:
 
 ```powershell
