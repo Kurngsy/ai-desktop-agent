@@ -94,6 +94,15 @@ class VisualAutopilotTests(unittest.TestCase):
         self.assertIn("ai_annotation", context["focus"][0]["reasons"])
         self.assertFalse(context["has_image"])
 
+    def test_default_autopilot_does_not_capture_before_a_target_is_bound(self):
+        status = self.daemon.visual_autopilot_status()
+
+        self.assertTrue(status["enabled"])
+        self.assertFalse(status["world_running"])
+        self.assertIsNone(status["bound_target_hwnd"])
+        self.assertIsNone(self.daemon.visual_world)
+        self.assertEqual(self.created, [])
+
     def test_fullscreen_overlay_pauses_autopilot_world(self):
         self.daemon.on_workspace_follow_result({"status": "applied", "mode": "split", "target_hwnd": 1234})
         world = self.created[0][1]

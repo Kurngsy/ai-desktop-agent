@@ -19,9 +19,8 @@ class VisualClientContractTests(unittest.TestCase):
             finally:
                 daemon.close()
 
-        self.assertEqual(ping["version"], "0.9.0")
-        self.assertEqual(agent.VERSION, "0.9.0")
-        self.assertEqual(__version__, "0.9.0")
+        self.assertEqual(ping["version"], agent.VERSION)
+        self.assertEqual(agent.VERSION, __version__)
 
     def test_generic_client_forwards_visual_brief_without_a_special_transport(self):
         response = {"ok": True, "scene_rev": 7}

@@ -1,5 +1,93 @@
 # Changelog
 
+## 1.0.0 - 2026-12-31
+
+- Draft monitoring now defaults to a 0.5 second active cadence and
+  `idle_interval:null`. With no active request, waiter, unacknowledged draft or
+  daemon work, the monitor blocks on its condition and performs no UIA polling
+  until activity wakes it.
+- Added a unified session initializer behind native `desktop_session`: it accepts
+  a HWND or unique title fragment without shell window discovery, repairs invalid
+  layout, temporarily minimizes higher-Z blockers covering the target centre or
+  at least 5% of its area, and focuses once only from the agent, a managed
+  blocker or the target itself.
+- Added a persistent blocker-restoration journal. Managed windows are restored
+  on `desktop_release`, idle-session expiry, daemon shutdown, initialization
+  failure or daemon startup recovery after an interrupted process, while
+  already restored and closed windows are skipped safely.
+- Native MCP sessions now have daemon-wide single-owner leases. A newly
+  initialized session supersedes older sessions and restores their temporary
+  blockers; stale session ids cannot dispatch input. Foreground handling stays
+  inside the serialized daemon action path, and native actions no longer move
+  the cursor back to the agent through automatic thinking-stage recovery.
+- Native MCP observations now include the resident draft monitor projection,
+  advance session revisions for unsent draft changes and publish a
+  `desktop_draft` notification. Added `desktop_acknowledge_draft` for exact
+  revision acknowledgement, and preserved `draft_intervention` as the native
+  action error kind instead of flattening it to `desktop_action_failed`.
+- MCP/session initialization and Prism's managed instructions now require an
+  explicitly user-selected interaction method to persist through every task
+  phase; a faster search or direct-navigation shortcut cannot replace it.
+- Desktop-control instructions now default to quiet execution after tool
+  results until a blocker, live user draft, confirmation or completion. The
+  rule explicitly preserves observation, playback readback and safety checks.
+- The Codex Prism contract now enables the ChatGPT draft monitor alongside the
+  workspace follower, so native observations carry live unsent steering from
+  a clean enable without a separate manual configuration step. Disabling the
+  switch explicitly revokes the persisted draft-monitor configuration before
+  stopping the daemon.
+- Aligned the internal usage manual title with the runtime version (`1.0.0`)
+  and added a contract test that prevents future header drift.
+- Clarified background-monitoring activation: Visual Autopilot never captures
+  without a bound window target, and draft monitoring starts only after explicit
+  configuration or restoration of persisted authorization.
+- Split pure verification, frame observation, monitoring configuration, RPC
+  error, and neutral visual-condition logic into dedicated modules. Existing
+  `daemon` and `visual_world` imports remain available for compatibility.
+- Moved `DraftMonitor` and `RegionWatcher` into isolated background-monitor
+  modules and centralized vendored Win32 runtime loading. This reduces the
+  daemon core by about one fifth without changing RPC methods or persisted
+  configuration formats.
+- Added a deterministic, model-free capability router for task-scoped
+  automatic adoption. Targeted snapshots can now carry a bounded UIA
+  projection, post-action observations receive a short readiness budget,
+  repeated ROIs obtain a leased watcher, stable annotated regions create
+  memory-only maps, and repeated bounded action batches compile into
+  non-persistent ephemeral skills that execute later identical batches within
+  the same task without adding operations.
+- Added optional `capability_assist` and `capability_hints` response fields
+  without adding RPC methods or required parameters. Automatic watchers and
+  ephemeral skills expire after 90 seconds of inactivity and never generate
+  additional input operations.
+- Reworked common observation around a concurrent observation bundle:
+  targeted snapshots include independent, cache-backed UIA and local Windows
+  OCR sources with status, coverage, age, stale and timing data. Empty or
+  missing sources are no longer reported as successfully adopted.
+- Added a persistent local AI bridge that reuses one authenticated socket and
+  hands images to the model as native image content instead of Base64 text.
+- Added request, snapshot and action-job timing plus `status.timings`
+  percentiles. Safe foreground actions use a reduced stage fast path and return
+  a compact post-action observation in the same job.
+- Disabled the low-hit-rate watcher, automatic map and ephemeral-skill routing
+  by default. Those RPC capabilities remain available for explicit use.
+- Added a Codex-native stdio MCP server with persistent desktop sessions.
+  Foreground actions return after input dispatch while an independent
+  background RPC connection advances observation revisions. Native MCP tools
+  expose session, observe, act, bounded sequence and release without adding
+  daemon RPC methods or blocking actions on UI stability.
+- Replaced periodic full MCP snapshots with watcher-backed light checks and
+  adaptive idle backoff. Incremental observation omits duplicate images,
+  returns changed-region crops in auto mode, and exposes OCR/UIA/full-refresh
+  statistics. Sessions now expire after inactivity, interrupt sequences for
+  unacknowledged drafts, reject stale absolute coordinates after geometry
+  changes, and mask windows covering the capture target.
+- Split deferred snapshot enrichment from base capture. `desktop_observe`
+  now returns the current image and geometry immediately, then polls the same
+  `observation_id` for OCR/UIA without recapturing; base and enrichment
+  revisions are tracked independently. Observation source profiles skip OCR
+  for UIA-rich windows, and the persistent OCR worker is launched without a
+  visible console window.
+
 ## 0.9.0 - 2026-12-30
 
 - Enabled low-overhead Visual Autopilot by default. When the resident workspace

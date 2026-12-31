@@ -1,9 +1,23 @@
 # AI Desktop Agent
 
 供其他 AI 直接执行的完整操作规范、RPC 模板、干扰分类和最佳参数见 [AI_USAGE.md](AI_USAGE.md)。
-版本变化、代码强制策略以及 `0.6.0–0.9.0` 的视觉技能、反射器、证据回执与默认 Autopilot 见 [CHANGELOG.md](CHANGELOG.md)。
+版本变化、代码强制策略以及 `0.6.0–1.0.0` 的视觉技能、反射器、原生 MCP 会话和默认 Autopilot 见 [CHANGELOG.md](CHANGELOG.md)。
 
 一个面向 AI 调用、无人工界面的 Windows 桌面辅助应用。它把 DXGI 捕获、Win32 鼠标键盘、异步任务、区域指纹监视和验证集中在一个当前用户常驻进程中，AI 通过本地结构化 RPC 使用，不再管理多个 PTY、拼接 Base64 分块或猜测 `ok:true`。
+
+## 代码结构
+
+- `desktop_agent/daemon.py`：常驻进程、RPC 路由、动作编排、窗口与阶段管理。
+- `desktop_agent/draft_monitor.py`、`region_watcher.py`：隔离运行的草稿监控和区域 watcher 生命周期。
+- `desktop_agent/verification.py`、`frame_observation.py`：批量结果断言、指纹、帧差与页面就绪判断。
+- `desktop_agent/monitoring_config.py`：后台监控配置默认值、范围校验与持久化模型。
+- `desktop_agent/capability_assist.py`：任务租约、能力触发、自动采用和结构化提示。
+- `desktop_agent/observation.py`、`bridge.py`：并发 UIA/OCR 观察源、缓存、计时和常驻 AI 传输适配。
+- `mcp_server.py`：Codex 原生常驻 stdio MCP 会话和后台观察 revision。
+- `desktop_agent/visual_world.py`、`visual_conditions.py`：内存视觉世界与纯视觉条件求值。
+- `desktop_agent/errors.py`、`runtime_api.py`、`time_utils.py`：共享错误模型、Win32 运行时入口和时间工具。
+
+`daemon` 与 `visual_world` 继续导出原有符号，外部客户端和既有测试不需要改变导入路径。
 
 ## 与 Codex Prism 的关系
 
@@ -50,7 +64,7 @@ $p | & F:\python38\python.exe -B agent.py snapshot --stdin
 
 所有响应都是单行 ASCII JSON（非 ASCII 字段用 `\uXXXX` 安全转义）；`--timeout` 控制 RPC 等待上限。客户端自身遇到无效 JSON、参数文件不可读或参数来源冲突时也返回结构化 JSON 错误和 `hint`，不再只输出 Python traceback。
 
- 未发送草稿可由 daemon 常驻监控：`configure_draft_monitor` 配置目标聊天窗口与自适应轮询周期。活动请求、排队动作、活跃 watcher、`wait_draft` 调用方或未确认草稿存在时使用快速 `interval`（默认 `0.10` 秒）；完全空闲时退回 `idle_interval`（默认 `1.0` 秒），新活动会立即唤醒空闲采样。线程通过 UIA Property 30045 读取非密码编辑框，以递增值发布 `priority:1000` 的 `draft` 事件；`draft_status` 和 `wait_draft` 可读取当前值、轮询模式和当前周期或等待下一修订。配置写入 `runtime/draft_monitor.json`，重启自动恢复。新非空草稿尚未确认时，会实时中断正在进行的移动、拖拽、滚动、逐字输入、sleep、watcher 等待、`wait_ready` 和 batch 后续步骤，返回 `draft_intervention`、产生草稿时的 `checkpoint` 和停止位置。读取状态、事件或干预响应不会自动确认；吸收草稿后须用观察到的精确修订号调用 `acknowledge_draft`。
+未发送草稿监控需要显式调用 `configure_draft_monitor` 配置目标聊天窗口；没有配置或持久化授权时，daemon 不创建监控线程。活动请求、排队动作、活跃 watcher、`wait_draft` 调用方或未确认草稿存在时按 `interval` 轮询（默认 0.5 秒）；完全空闲且 `idle_interval:null` 时停止采样并在条件变量上等待，新活动会立即唤醒。旧配置仍可指定正数 `idle_interval`。线程通过 UIA Property 30045 读取非密码编辑框，以递增值发布 `priority:1000` 的 `draft` 事件；`draft_status` 和 `wait_draft` 可读取当前值、轮询模式和当前周期或等待下一修订。配置写入 `runtime/draft_monitor.json`，重启自动恢复，监测值只保留在内存状态中。新非空草稿尚未确认时，会实时中断正在进行的移动、拖拽、滚动、逐字输入、sleep、watcher 等待、`wait_ready` 和 batch 后续步骤，返回 `draft_intervention`、产生草稿时的 `checkpoint` 和停止位置。读取状态、事件或干预响应不会自动确认；吸收草稿后须用观察到的精确修订号调用 `acknowledge_draft`。
 
 ## 核心接口
 
@@ -102,7 +116,21 @@ $p | & F:\python38\python.exe -B agent.py snapshot --stdin
 
 0.8.0 将证据等级固化为运行规则：含真实输入的技能默认必须在最后一次输入后声明 `visual_assert`，否则定义被拒绝；可选 `require_confirmation:false` 只能得到 `unverified`。每次运行都会生成带 SHA-256 的本地回执，明确记录 confirmed/unverified/failed、等级、输入遥测清洁度和成功后置条件。
 
-0.9.0 默认启用 Visual Autopilot：workspace follower 选中右侧目标后自动启动低开销视觉世界并跟随目标切换；`snapshot`/`status` 自动附带紧凑场景摘要、标注与焦点区域，普通 AI 不需要主动学习视觉 RPC 就能获得视觉连续性。手工 `visual_start` 仍优先，Autopilot 也可随时关闭或调参。
+0.9.0 默认允许启用 Visual Autopilot，但不会在没有目标窗口时自行抓屏：只有 workspace follower 已显式配置并选中右侧目标，或当前定向观察/动作明确绑定窗口，才会启动低开销视觉世界并跟随目标切换。`snapshot`/`status` 自动附带紧凑场景摘要、标注与焦点区域，普通 AI 不需要主动学习视觉 RPC 就能获得视觉连续性。手工 `visual_start` 仍优先，Autopilot 可随时关闭，关闭状态会持久化。
+
+## 并发观察包与常驻桥接
+
+普通 `snapshot` 现在附带 `snapshot.observation`。它把图像、窗口和光标坐标与独立的 UIA、Windows 本地 OCR 来源放在同一个响应中。两个增强来源使用有界工作线程和缓存，只等待各自的软预算；未及时返回的来源标记为 `pending`，空 UIA 与缺失语言包等状态不会被报告成成功。OCR 保持内存传递并使用系统已安装的本地语言，不调用 VLM 或网络服务。
+
+动作 job 在安全且目标保持前台时走快速路径，减少重复窗口编排和光标恢复。成功动作同时返回紧凑的 `post_observation`，包含动作后前台、光标、上下文编号和可见差异，不再要求 AI 为普通读回额外发起一次快照。`status.timings` 提供常用 RPC 和观察增强的 p50/p95。
+
+`desktop_agent.bridge.DesktopBridge` 为 AI 宿主提供持久本地 RPC 连接，并把 data URL 图片拆成原生图片内容块，正文不再携带长 Base64。它使用现有认证与 RPC 契约。此前 watcher、地图和临时技能自动编译默认关闭；显式 RPC 继续可用。
+
+Codex 可通过仓库根目录的 `mcp_server.py` 以 stdio MCP 使用常驻会话。它提供 `desktop_session`、`desktop_observe`、`desktop_act`、`desktop_sequence`、`desktop_acknowledge_draft` 和 `desktop_release`。`desktop_session` 可直接按标题解析目标，并在统一初始化中检查布局、收起符合条件的遮挡、完成一次安全焦点交接；释放、空闲过期、daemon 关闭或下次启动恢复时会还原这些窗口。daemon 只允许一个活动原生会话持有前台控制，新会话会取代旧会话并恢复其临时窗口，旧 session_id 不能继续发送输入。前台处理留在串行动作锁内，原生动作结束后不再自动把光标送回代理窗口。动作只到物理输入派发完成，后台使用独立 RPC 连接继续更新图片、OCR、UIA、前台、草稿状态和 revision，模型下一次观察直接读取最新缓存。`desktop_observe.draft_monitor` 暴露未发送草稿的精确 revision；动作被草稿打断时保留 `draft_intervention`，吸收草稿后按该精确 revision 显式确认。动作不会因等待页面稳定而阻塞，MCP 通知可在 Codex Prism 状态中显示执行进度。
+
+MCP 后台使用已有 RegionWatcher 的低成本指纹检测，不在空闲周期调用完整快照；只有动作待确认、材料变化或显式观察时才执行完整 OCR/UIA。`desktop_observe` 默认 `image_mode:auto`：revision 未变时只返回文本和年龄，变化较小时返回高分辨率局部裁剪，整图由初始化、`full` 模式或大范围变化触发。会话约 120 秒无工具活动后自动停止后台观察，动作目标几何变化后会拒绝陈旧绝对坐标，窗口上方覆盖区域会在快照中遮蔽并报告覆盖比例。
+
+按需观察采用两阶段返回：基础快照先生成同一帧的图片、窗口、光标、草稿和基础 revision；OCR/UIA 由 daemon 按 `observation_id` 在后台补齐，并提升独立的 `enrichment_revision`。MCP 后续只查询该观察记录，不重新抓屏；同一帧的并发请求由 daemon single-flight。动态视频可能持续保持语义 `pending`，但图片仍是当前基础 revision，年龄和缺少来源会明确报告。
 
 可直接运行一条命令的端到端演示：
 
@@ -324,5 +352,5 @@ Watcher 改变窗口相对 ROI 布局时，仍通过 `watch_stop` 后新建 watc
 - 同时排队或运行的动作最多 64 个，超过时返回可重试的 `action_queue_full`，防止调用方失控时无限创建等待线程。
 - 活跃 watcher 最多 8 个并默认 5 分钟自动过期，防止客户端中断后遗留抓屏线程。
 - `status` 新增 `job_queue`、`job_retention`、`watcher_policy` 和 `runtime`，可直接观察待处理任务、清理计数、watcher 自动移除数和 Python 线程数。
-- 草稿监控在真正空闲时降低到默认 1 秒，在执行请求、动作、watcher 验证或等待草稿时自动提升到默认 0.1 秒；`draft_monitor.polling_mode` 与 `current_interval` 显示实时状态。
+- 草稿监控默认在活动期每 0.5 秒检查，在真正空闲时完全暂停并等待唤醒；`draft_monitor.polling_mode` 为 `idle` 时 `current_interval` 为 `null`。
 

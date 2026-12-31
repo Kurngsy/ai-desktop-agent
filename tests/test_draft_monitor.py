@@ -19,6 +19,10 @@ class FakeEventBus:
 class FakeDaemon:
     def __init__(self):
         self.events = FakeEventBus()
+        self.fast = False
+
+    def draft_monitor_should_poll_fast(self):
+        return self.fast
 
     def find_window_info(self, title_contains=None, window_hwnd=None):
         return {
@@ -60,6 +64,49 @@ class MutableInspector:
 
 
 class DraftMonitorTests(unittest.TestCase):
+    def test_idle_monitor_waits_without_polling_until_activity_wakes_it(self):
+        fake_daemon = FakeDaemon()
+        inspector = MutableInspector()
+        inspector.value = ""
+        monitor = agent_daemon.DraftMonitor(
+            fake_daemon,
+            {
+                "window_title_contains": "ChatGPT",
+                "interval": 0.10,
+                "idle_interval": None,
+            },
+        )
+        with mock.patch.object(agent_daemon.BASE, "UIAInspector", return_value=inspector):
+            monitor.start()
+            try:
+                time.sleep(0.30)
+                self.assertEqual(monitor.samples, 0)
+                self.assertEqual(monitor.polling_mode, "idle")
+                self.assertIsNone(monitor.current_interval)
+
+                fake_daemon.fast = True
+                monitor.wake_for_activity()
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline and monitor.samples < 1:
+                    time.sleep(0.02)
+                self.assertGreaterEqual(monitor.samples, 1)
+
+                fake_daemon.fast = False
+                monitor.acknowledge_current()
+                monitor.wake_for_activity()
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline:
+                    if monitor.polling_mode == "idle" and monitor.current_interval is None:
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(monitor.polling_mode, "idle")
+                self.assertIsNone(monitor.current_interval)
+                samples_at_idle = monitor.samples
+                time.sleep(0.30)
+                self.assertEqual(monitor.samples, samples_at_idle)
+            finally:
+                monitor.stop()
+
     def test_resident_monitor_publishes_each_latest_draft_revision(self):
         fake_daemon = FakeDaemon()
         inspector = MutableInspector()
@@ -306,6 +353,15 @@ class DraftInterruptTests(unittest.TestCase):
 
 
 class DraftMonitorConfigurationTests(unittest.TestCase):
+    def test_monitor_is_inactive_without_explicit_or_persisted_configuration(self):
+        with tempfile.TemporaryDirectory() as runtime:
+            daemon = agent_daemon.AgentDaemon("127.0.0.1", 0, runtime)
+            self.assertIsNone(daemon.draft_monitor)
+            status = daemon._draft_monitor_status()
+            self.assertFalse(status["enabled"])
+            self.assertFalse(status["running"])
+            daemon.close()
+
     def test_configuration_is_persisted_and_restored_on_restart(self):
         class StubMonitor:
             instances = []

@@ -29,27 +29,26 @@ class DraftPolicyFakeDaemon:
 
 
 class DraftAdaptiveIntervalTests(unittest.TestCase):
-    def test_poll_policy_uses_idle_and_active_modes(self):
+    def test_poll_policy_uses_active_and_idle_disabled_modes(self):
         fake = DraftPolicyFakeDaemon()
         monitor = agent_daemon.DraftMonitor(
             fake,
             {
                 "window_title_contains": "ChatGPT",
-                "interval": 0.10,
-                "idle_interval": 0.80,
+                "interval": 0.50,
             },
         )
-        self.assertEqual(monitor._poll_policy(), ("idle", 0.80))
+        self.assertEqual(monitor._poll_policy(), ("idle", None))
 
         monitor.current = {"value": "stop", "revision": 1}
         monitor.revision = 1
-        self.assertEqual(monitor._poll_policy(), ("active", 0.10))
+        self.assertEqual(monitor._poll_policy(), ("active", 0.50))
 
         monitor.acknowledge_current()
-        self.assertEqual(monitor._poll_policy(), ("idle", 0.80))
+        self.assertEqual(monitor._poll_policy(), ("idle", None))
 
         fake.fast = True
-        self.assertEqual(monitor._poll_policy(), ("active", 0.10))
+        self.assertEqual(monitor._poll_policy(), ("active", 0.50))
 
     def test_idle_interval_cannot_be_shorter_than_active_interval(self):
         with self.assertRaises(ValueError):
@@ -97,13 +96,14 @@ class DraftAdaptiveIntervalTests(unittest.TestCase):
                 daemon = agent_daemon.AgentDaemon("127.0.0.1", 0, runtime)
                 response = daemon.configure_draft_monitor({
                     "window_title_contains": "ChatGPT",
-                    "interval": 0.10,
                 })
-                self.assertEqual(response["draft_monitor"]["config"]["idle_interval"], 1.0)
+                self.assertEqual(response["draft_monitor"]["config"]["interval"], 0.5)
+                self.assertIsNone(response["draft_monitor"]["config"]["idle_interval"])
                 persisted = json.loads(
                     Path(runtime, "draft_monitor.json").read_text(encoding="utf-8")
                 )
-                self.assertEqual(persisted["idle_interval"], 1.0)
+                self.assertEqual(persisted["interval"], 0.5)
+                self.assertIsNone(persisted["idle_interval"])
                 daemon.close()
 
 

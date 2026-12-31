@@ -2,9 +2,12 @@
 """Single-process desktop agent daemon with structured local RPC."""
 
 import argparse
+import base64
 import collections
+import copy
 import ctypes
 from ctypes import wintypes
+import hashlib
 import json
 import math
 import os
@@ -18,17 +21,35 @@ import time
 import traceback
 
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image
 
 
-SKILL_SCRIPTS = Path(os.environ.get(
-    "DESKTOP_CONTROL_SCRIPTS",
-    str(Path(__file__).resolve().parent / "vendor"),
-))
-if str(SKILL_SCRIPTS) not in sys.path:
-    sys.path.insert(0, str(SKILL_SCRIPTS))
+try:
+    from desktop_agent.runtime_api import BASE, SKILL_SCRIPTS
+except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
+    from runtime_api import BASE, SKILL_SCRIPTS
 
-import desktop_control as BASE  # noqa: E402
+try:
+    from desktop_agent.draft_monitor import DraftMonitor
+except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
+    from draft_monitor import DraftMonitor
+
+try:
+    from desktop_agent.region_watcher import (
+        DEFAULT_WATCHER_TTL_S,
+        MAX_WATCHER_TTL_S,
+        MIN_WATCHER_TTL_S,
+        RegionWatcher,
+        window_availability,
+    )
+except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
+    from region_watcher import (
+        DEFAULT_WATCHER_TTL_S,
+        MAX_WATCHER_TTL_S,
+        MIN_WATCHER_TTL_S,
+        RegionWatcher,
+        window_availability,
+    )
 
 try:
     from desktop_agent.visual_world import VisualWorld
@@ -52,13 +73,11 @@ except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
 
 try:
     from desktop_agent.clipboard_safety import (
-        ClipboardSafetyError,
         finish_clipboard_text,
         replace_clipboard_text,
     )
 except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
     from clipboard_safety import (
-        ClipboardSafetyError,
         finish_clipboard_text,
         replace_clipboard_text,
     )
@@ -90,6 +109,138 @@ try:
     from desktop_agent.workspace_follower import WorkspaceFollower
 except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
     from workspace_follower import WorkspaceFollower
+
+try:
+    from desktop_agent.session_initialization import (
+        SessionBlockerRegistry,
+        foreground_allows_session_focus,
+        select_session_blockers,
+    )
+except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
+    from session_initialization import (
+        SessionBlockerRegistry,
+        foreground_allows_session_focus,
+        select_session_blockers,
+    )
+
+try:
+    from desktop_agent.errors import (
+        AgentRequestError,
+        DraftInterventionError,
+        ExternalInterferenceError,
+        WINDOW_HINT_LIMIT,
+        WindowNotFoundError,
+        serialize_error,
+    )
+except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
+    from errors import (
+        AgentRequestError,
+        DraftInterventionError,
+        ExternalInterferenceError,
+        WINDOW_HINT_LIMIT,
+        WindowNotFoundError,
+        serialize_error,
+    )
+
+try:
+    from desktop_agent.frame_observation import (
+        FingerprintComparator,
+        MAX_FINGERPRINT_CELLS,
+        _analyze_readiness_sample,
+        _largest_flat_component_ratio,
+        _readiness_sample,
+        _readiness_transition_delta,
+        analyze_frame_readiness,
+        fingerprint_array,
+        fingerprint_array_from_roi,
+        fingerprint_region,
+        fingerprint_stats,
+        parse_grid,
+        parse_region,
+    )
+except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
+    from frame_observation import (
+        FingerprintComparator,
+        MAX_FINGERPRINT_CELLS,
+        _analyze_readiness_sample,
+        _largest_flat_component_ratio,
+        _readiness_sample,
+        _readiness_transition_delta,
+        analyze_frame_readiness,
+        fingerprint_array,
+        fingerprint_array_from_roi,
+        fingerprint_region,
+        fingerprint_stats,
+        parse_grid,
+        parse_region,
+    )
+
+try:
+    from desktop_agent.monitoring_config import (
+        DEFAULT_DRAFT_ACTIVE_INTERVAL_S,
+        DEFAULT_DRAFT_IDLE_INTERVAL_S,
+        DEFAULT_VISUAL_AUTOPILOT_CONFIG,
+        MAX_DRAFT_IDLE_INTERVAL_S,
+        normalize_draft_monitor_config,
+        normalize_visual_autopilot_config,
+        normalize_workspace_follower_config,
+    )
+except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
+    from monitoring_config import (
+        DEFAULT_DRAFT_ACTIVE_INTERVAL_S,
+        DEFAULT_DRAFT_IDLE_INTERVAL_S,
+        DEFAULT_VISUAL_AUTOPILOT_CONFIG,
+        MAX_DRAFT_IDLE_INTERVAL_S,
+        normalize_draft_monitor_config,
+        normalize_visual_autopilot_config,
+        normalize_workspace_follower_config,
+    )
+
+try:
+    from desktop_agent.time_utils import now_ms
+except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
+    from time_utils import now_ms
+
+try:
+    from desktop_agent.capability_assist import CapabilityAssistManager
+except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
+    from capability_assist import CapabilityAssistManager
+
+try:
+    from desktop_agent.observation import ObservationCoordinator
+except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
+    from observation import ObservationCoordinator
+
+try:
+    from desktop_agent.verification import (
+        _EXPECTATION_MISSING,
+        _compact_verification_value,
+        _json_contains,
+        _json_subset_match,
+        _json_values_equal,
+        _lookup_result_path,
+        _validate_expectation,
+        _validate_result_path,
+        evaluate_expectations,
+        resolve_step_refs,
+        validate_batch_expectations,
+        verify_step_result,
+    )
+except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
+    from verification import (
+        _EXPECTATION_MISSING,
+        _compact_verification_value,
+        _json_contains,
+        _json_subset_match,
+        _json_values_equal,
+        _lookup_result_path,
+        _validate_expectation,
+        _validate_result_path,
+        evaluate_expectations,
+        resolve_step_refs,
+        validate_batch_expectations,
+        verify_step_result,
+    )
 
 # Explicit prototypes are required on 64-bit Python for pseudo-handles such as
 # HWND_TOPMOST (-1) and HWND_NOTOPMOST (-2). Without argtypes ctypes truncates
@@ -128,30 +279,12 @@ BASE.user32.SetWindowPlacement.restype = wintypes.BOOL
 
 DEFAULT_PORT = 17832
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
-VERSION = "0.9.0"
-WINDOW_HINT_LIMIT = 20
-MAX_FINGERPRINT_CELLS = 4096
+VERSION = "1.0.0"
 MAX_RETAINED_FINISHED_JOBS = 500
 MAX_PENDING_JOBS = 64
 MAX_ACTIVE_WATCHERS = 8
+NATIVE_SESSION_IDLE_TTL_S = 120.0
 MAX_OBSERVATION_BASELINES = 32
-DEFAULT_WATCHER_TTL_S = 300.0
-MIN_WATCHER_TTL_S = 0.05
-MAX_WATCHER_TTL_S = 86400.0
-DEFAULT_DRAFT_IDLE_INTERVAL_S = 1.0
-MAX_DRAFT_IDLE_INTERVAL_S = 60.0
-DEFAULT_VISUAL_AUTOPILOT_CONFIG = {
-    "enabled": True,
-    "interval_s": 0.5,
-    "idle_interval_s": 2.0,
-    "analysis_width": 256,
-    "stable_ms": 250.0,
-    "history": 120,
-    "max_regions": 12,
-    "max_watchers": 8,
-    "pause_fullscreen": True,
-    "include_in_snapshot": True,
-}
 DRAFT_ACTIVITY_EXEMPT_METHODS = frozenset((
     "ping",
     "status",
@@ -208,115 +341,6 @@ DRAFT_ACTIVITY_EXEMPT_METHODS = frozenset((
 ))
 
 
-def now_ms():
-    return int(time.time() * 1000)
-
-
-class AgentRequestError(RuntimeError):
-    """Structured, recoverable RPC error intended for an AI caller."""
-
-    def __init__(self, message, kind="request_error", details=None, hint=None, retryable=False):
-        super().__init__(message)
-        self.kind = kind
-        self.details = details or {}
-        self.hint = hint
-        self.retryable = bool(retryable)
-
-
-class WindowNotFoundError(AgentRequestError):
-    def __init__(self, matcher, visible_windows):
-        compact = [
-            {
-                "hwnd": int(item.get("hwnd", 0)),
-                "title": item.get("title", ""),
-                "pid": int(item.get("pid", 0) or 0),
-                "rect": list(item.get("rect") or []),
-                "foreground": bool(item.get("foreground", False)),
-            }
-            for item in visible_windows[:WINDOW_HINT_LIMIT]
-        ]
-        label = json.dumps(matcher, ensure_ascii=False, separators=(",", ":"))
-        super().__init__(
-            "window not found for matcher %s" % label,
-            kind="window_not_found",
-            details={
-                "matcher": matcher,
-                "visible_windows": compact,
-                "visible_window_count": len(visible_windows),
-                "visible_windows_truncated": len(visible_windows) > len(compact),
-            },
-            hint="Refresh with list_windows, then retry using window_hwnd for a stable identity.",
-            retryable=True,
-        )
-
-
-class ExternalInterferenceError(RuntimeError):
-    def __init__(self, message, telemetry=None):
-        super().__init__(message)
-        self.telemetry = telemetry or {}
-
-
-class DraftInterventionError(AgentRequestError):
-    """Raised when a new unsent draft supersedes the running plan."""
-
-    def __init__(self, draft, checkpoint, position=None):
-        details = {
-            "checkpoint": str(checkpoint),
-            "draft": dict(draft),
-        }
-        if position is not None:
-            details["position"] = [int(position[0]), int(position[1])]
-        super().__init__(
-            "latest unsent draft changed during %s; execution paused" % checkpoint,
-            kind="draft_intervention",
-            details=details,
-            hint=(
-                "Read draft_status, follow the latest unsent draft, then call "
-                "acknowledge_draft with that exact revision only if the revised task permits resuming."
-            ),
-            retryable=False,
-        )
-
-
-def serialize_error(error):
-    payload = {"type": type(error).__name__, "message": str(error)}
-    if isinstance(error, AgentRequestError):
-        payload.update({
-            "kind": error.kind,
-            "retryable": error.retryable,
-            "details": error.details,
-        })
-        if error.hint:
-            payload["hint"] = error.hint
-    elif isinstance(error, ExternalInterferenceError):
-        payload["telemetry"] = error.telemetry
-        payload["kind"] = error.telemetry.get("kind", "external_interference")
-    elif isinstance(error, ClipboardSafetyError):
-        payload.update({
-            "kind": error.kind,
-            "retryable": error.retryable,
-            "details": error.details,
-        })
-        if error.hint:
-            payload["hint"] = error.hint
-    elif isinstance(error, KeyError):
-        parameter = error.args[0] if error.args else None
-        payload["kind"] = "missing_parameter"
-        payload["details"] = {"parameter": parameter}
-        payload["hint"] = "Add the missing parameter and retry the RPC."
-    elif isinstance(error, json.JSONDecodeError):
-        payload["kind"] = "invalid_json"
-        payload["hint"] = "Send one UTF-8 JSON object followed by a newline."
-    elif isinstance(error, UnicodeDecodeError):
-        payload["kind"] = "invalid_encoding"
-        payload["hint"] = "Encode the request body as UTF-8 JSON."
-    elif isinstance(error, ValueError):
-        payload["kind"] = "invalid_value"
-        payload["hint"] = "Check the parameter type, shape, and numeric range."
-    else:
-        payload["kind"] = "internal_error"
-        payload["retryable"] = False
-    return payload
 
 
 def root_window_at(x, y):
@@ -328,17 +352,6 @@ def root_window_at(x, y):
     return int(root or child)
 
 
-def window_availability(hwnd):
-    """Return (available, reason) for a tracked top-level window handle."""
-    user32 = BASE.user32
-    handle = wintypes.HWND(int(hwnd))
-    if not user32.IsWindow(handle):
-        return False, "window_closed"
-    if not user32.IsWindowVisible(handle):
-        return False, "window_hidden"
-    if user32.IsIconic(handle):
-        return False, "window_minimized"
-    return True, None
 
 
 def restore_maximized_without_activation(user32, hwnd):
@@ -694,28 +707,8 @@ def interruptible_drag(x1, y1, x2, y2, duration=0.6, button="left", interrupt_ch
     }
 
 
-def parse_region(value, default=None):
-    if value is None:
-        return default
-    if isinstance(value, str):
-        parts = [int(p.strip()) for p in value.split(",")]
-    else:
-        parts = [int(v) for v in value]
-    if len(parts) != 4:
-        raise ValueError("region must be [x, y, width, height]")
-    return parts
 
 
-def parse_grid(value):
-    if isinstance(value, str):
-        parts = [int(p.strip()) for p in value.split(",")]
-    else:
-        parts = [int(v) for v in value]
-    if len(parts) != 2 or parts[0] < 2 or parts[1] < 2:
-        raise ValueError("grid must contain two integers >= 2")
-    if parts[0] * parts[1] > MAX_FINGERPRINT_CELLS:
-        raise ValueError("grid product must be at most %d cells" % MAX_FINGERPRINT_CELLS)
-    return parts
 
 
 def parse_center_rect(value):
@@ -771,474 +764,6 @@ def cursor_coordinates(cursor, region=None, image_size=None, window_rect=None):
     return result
 
 
-def fingerprint_array(frame, region, grid):
-    x, y, width, height = region
-    sh, sw = frame.shape[:2]
-    if x < 0 or y < 0 or width <= 0 or height <= 0 or x + width > sw or y + height > sh:
-        raise ValueError("region lies outside %dx%d desktop frame" % (sw, sh))
-    roi = np.ascontiguousarray(frame[y:y + height, x:x + width], dtype=np.uint8)
-    return fingerprint_array_from_roi(roi, grid)
-
-
-def fingerprint_array_from_roi(roi, grid):
-    contiguous = roi if roi.flags.c_contiguous else np.ascontiguousarray(roi, dtype=np.uint8)
-    image = Image.fromarray(contiguous, mode="RGB")
-    gray = image.convert("L").resize(tuple(grid), Image.Resampling.BILINEAR)
-    gray = gray.filter(ImageFilter.GaussianBlur(radius=0.7))
-    return np.asarray(gray, dtype=np.uint8).reshape(-1).copy()
-
-
-def fingerprint_region(frame, region, grid):
-    return fingerprint_array(frame, region, grid).tolist()
-
-
-def _readiness_sample(frame):
-    array = np.asarray(frame)
-    if array.ndim != 3 or array.shape[2] != 3:
-        raise ValueError("frame readiness requires an RGB image")
-    image = Image.fromarray(array.astype(np.uint8, copy=False), mode="RGB")
-    width, height = image.size
-    sample_width = 160
-    sample_height = max(16, int(round(height * sample_width / max(1, width))))
-    return np.asarray(
-        image.resize((sample_width, sample_height), Image.Resampling.BILINEAR),
-        dtype=np.float32,
-    )
-
-
-def _readiness_transition_delta(reference, current):
-    """Measure material frame change against the previous observation."""
-    first = np.asarray(reference, dtype=np.float32)
-    second = np.asarray(current, dtype=np.float32)
-    if first.shape != second.shape:
-        return {
-            "mae": None,
-            "changed_ratio": 1.0,
-            "material": True,
-            "reason": "shape_changed",
-        }
-    delta = np.abs(first - second)
-    mae = float(delta.mean())
-    changed_ratio = float((delta.mean(axis=2) >= 12.0).mean())
-    return {
-        "mae": round(mae, 4),
-        "changed_ratio": round(changed_ratio, 6),
-        "material": bool(changed_ratio >= 0.004 or mae >= 2.0),
-        "reason": "pixel_difference",
-    }
-
-
-def _largest_flat_component_ratio(mask):
-    rows, cols = mask.shape
-    seen = np.zeros(mask.shape, dtype=bool)
-    largest = 0
-    for y, x in zip(*np.where(mask)):
-        if seen[y, x]:
-            continue
-        stack = [(int(y), int(x))]
-        seen[y, x] = True
-        size = 0
-        while stack:
-            cy, cx = stack.pop()
-            size += 1
-            for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                ny, nx = cy + dy, cx + dx
-                if 0 <= ny < rows and 0 <= nx < cols and mask[ny, nx] and not seen[ny, nx]:
-                    seen[ny, nx] = True
-                    stack.append((ny, nx))
-        largest = max(largest, size)
-    return float(largest) / float(max(1, mask.size))
-
-
-def _analyze_readiness_sample(small):
-    sample_height, sample_width = small.shape[:2]
-    rgb_mean = small.mean(axis=(0, 1))
-    rgb_std = small.std(axis=(0, 1))
-    gray = (
-        small[:, :, 0] * 0.299
-        + small[:, :, 1] * 0.587
-        + small[:, :, 2] * 0.114
-    )
-    dx = np.abs(gray[:, 1:] - gray[:, :-1])
-    dy = np.abs(gray[1:, :] - gray[:-1, :])
-    grad = np.zeros_like(gray)
-    grad[:, 1:] += dx * 0.5
-    grad[1:, :] += dy * 0.5
-    edge_density = float((grad >= 12.0).mean())
-    uniform_ratio = float((grad < 2.0).mean())
-    mean = float(gray.mean())
-    std = float(gray.std())
-    p05, p50, p95, p99 = [float(v) for v in np.percentile(gray, [5, 50, 95, 99])]
-    # Large, near-black rectangular regions are the common shape of an empty
-    # video player or freshly navigated content pane. Normal dark UI chrome is
-    # split into smaller cells by text and cards, so connected-component size
-    # separates the two without depending on any application identity.
-    block_size = 8
-    grid_height = (gray.shape[0] // block_size) * block_size
-    grid_width = (gray.shape[1] // block_size) * block_size
-    if grid_height >= block_size and grid_width >= block_size:
-        blocks = gray[:grid_height, :grid_width].reshape(
-            grid_height // block_size, block_size, grid_width // block_size, block_size
-        )
-        block_means = blocks.mean(axis=(1, 3))
-        block_stds = blocks.std(axis=(1, 3))
-        flat_black = (block_means <= 20.0) & (block_stds <= 3.5)
-        large_black_region_ratio = _largest_flat_component_ratio(flat_black)
-    else:
-        large_black_region_ratio = 0.0
-    reasons = []
-    if mean < 6.0 and p99 < 24.0:
-        reasons.append("nearly_black")
-    if std < 3.0:
-        reasons.append("flat_image")
-    if mean <= 38.0 and uniform_ratio >= 0.92 and edge_density <= 0.014:
-        reasons.append("dark_loading_like")
-    if uniform_ratio >= 0.965 and edge_density <= 0.010:
-        reasons.append("mostly_uniform_spinner_or_blank")
-    if mean >= 125.0 and uniform_ratio >= 0.86 and edge_density <= 0.012:
-        reasons.append("skeleton_or_light_placeholder")
-    if large_black_region_ratio >= 0.20:
-        reasons.append("large_black_content_region")
-    loading_candidate = bool(reasons)
-    return {
-        "loading_candidate": loading_candidate,
-        "reasons": reasons,
-        "mean": round(mean, 3),
-        "std": round(std, 3),
-        "percentiles": {"p05": round(p05, 3), "p50": round(p50, 3), "p95": round(p95, 3), "p99": round(p99, 3)},
-        "edge_density": round(edge_density, 5),
-        "uniform_ratio": round(uniform_ratio, 5),
-        "large_black_region_ratio": round(large_black_region_ratio, 5),
-        "rgb_mean": [round(float(v), 3) for v in rgb_mean],
-        "rgb_std": [round(float(v), 3) for v in rgb_std],
-        "sample_size": [sample_width, sample_height],
-    }
-
-
-def analyze_frame_readiness(frame):
-    """Classify likely loading/blank/skeleton frames from pixels without OCR."""
-    return _analyze_readiness_sample(_readiness_sample(frame))
-
-
-class FingerprintComparator:
-    """Precompute reference statistics for low-overhead watcher verification."""
-
-    def __init__(self, reference):
-        self.reference = np.asarray(reference, dtype=np.float64).reshape(-1)
-        if self.reference.size == 0:
-            raise ValueError("fingerprint reference is empty")
-        self.mean = float(self.reference.mean())
-        self.centered = self.reference - self.mean
-        self.variance = float(np.dot(self.centered, self.centered))
-
-    def compare(self, current):
-        values = np.asarray(current, dtype=np.float64).reshape(-1)
-        if values.size != self.reference.size:
-            raise ValueError("fingerprint shape mismatch")
-        mean_b = float(values.mean())
-        centered_b = values - mean_b
-        variance_b = float(np.dot(centered_b, centered_b))
-        if self.variance == 0.0 or variance_b == 0.0:
-            corr = 1.0 if self.variance == 0.0 and variance_b == 0.0 and self.mean == mean_b else 0.0
-        else:
-            corr = float(np.dot(self.centered, centered_b) / math.sqrt(self.variance * variance_b))
-        mae = float(np.abs(self.reference - values).mean())
-        return {
-            "mae": round(mae, 3),
-            "correlation": round(corr, 5),
-            "similarity": round(1.0 - mae / 255.0, 5),
-        }
-
-
-def fingerprint_stats(reference, current):
-    return FingerprintComparator(reference).compare(current)
-
-
-_EXPECTATION_MISSING = object()
-_EXPECTATION_OPERATORS = frozenset((
-    "$eq", "$ne", "$exists", "$in", "$contains",
-    "$gt", "$gte", "$lt", "$lte",
-))
-
-
-def _is_number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
-
-
-def _validate_result_path(path):
-    if not isinstance(path, str) or not path:
-        raise AgentRequestError(
-            "expectation paths must be non-empty strings",
-            kind="invalid_expectation",
-            details={"path": path, "reason": "invalid_path"},
-            hint="Use a dot path relative to the step result, for example readiness.outcome.",
-        )
-    for part in path.split("."):
-        if not part or part.startswith("$"):
-            raise AgentRequestError(
-                "expectation path contains an empty or reserved segment",
-                kind="invalid_expectation",
-                details={"path": path, "reason": "invalid_path"},
-                hint="Use dot-separated object keys or non-negative list indexes.",
-            )
-
-
-def _validate_expectation(expectation):
-    if not isinstance(expectation, dict) or not expectation:
-        raise AgentRequestError(
-            "expect must be a non-empty object of result paths",
-            kind="invalid_expectation",
-            details={"reason": "expectation_must_be_nonempty_object"},
-            hint='Example: {"readiness.outcome":"ready"} or {"satisfied":{"$eq":true}}.',
-        )
-    for path, spec in expectation.items():
-        _validate_result_path(path)
-        if isinstance(spec, dict) and spec:
-            if any(not isinstance(key, str) for key in spec):
-                raise AgentRequestError(
-                    "expectation operators must use string keys",
-                    kind="invalid_expectation",
-                    details={"path": path, "reason": "non_string_operator"},
-                )
-            operator_keys = [key for key in spec if key.startswith("$")]
-            if operator_keys and len(operator_keys) != len(spec):
-                raise AgentRequestError(
-                    "an expectation object cannot mix operators and literal keys",
-                    kind="invalid_expectation",
-                    details={"path": path, "reason": "mixed_operator_and_literal_object"},
-                    hint="Wrap literal object equality in {$eq: {...}}.",
-                )
-            for operator in operator_keys:
-                if operator not in _EXPECTATION_OPERATORS:
-                    raise AgentRequestError(
-                        "unsupported expectation operator: %s" % operator,
-                        kind="invalid_expectation",
-                        details={
-                            "path": path,
-                            "operator": operator,
-                            "supported_operators": sorted(_EXPECTATION_OPERATORS),
-                        },
-                        hint="Use an explicit operator or a shorthand literal equality value.",
-                    )
-                expected = spec[operator]
-                if operator == "$exists" and not isinstance(expected, bool):
-                    raise AgentRequestError(
-                        "$exists expects a boolean",
-                        kind="invalid_expectation",
-                        details={"path": path, "operator": operator},
-                    )
-                if operator == "$in" and not isinstance(expected, list):
-                    raise AgentRequestError(
-                        "$in expects a list",
-                        kind="invalid_expectation",
-                        details={"path": path, "operator": operator},
-                    )
-                if operator in ("$gt", "$gte", "$lt", "$lte") and not _is_number(expected):
-                    raise AgentRequestError(
-                        "%s expects a number" % operator,
-                        kind="invalid_expectation",
-                        details={"path": path, "operator": operator},
-                    )
-
-
-def validate_batch_expectations(steps):
-    for index, step in enumerate(steps):
-        if not isinstance(step, dict) or "expect" not in step:
-            continue
-        try:
-            _validate_expectation(step.get("expect"))
-        except AgentRequestError as error:
-            error.details = dict(error.details)
-            error.details["step_index"] = index
-            raise
-
-
-def _lookup_result_path(result, path):
-    current = result
-    for part in path.split("."):
-        if isinstance(current, dict):
-            if part not in current:
-                return False, _EXPECTATION_MISSING
-            current = current[part]
-        elif isinstance(current, list) and part.isdigit():
-            index = int(part)
-            if index >= len(current):
-                return False, _EXPECTATION_MISSING
-            current = current[index]
-        else:
-            return False, _EXPECTATION_MISSING
-    return True, current
-
-
-def _json_values_equal(first, second):
-    if isinstance(first, bool) or isinstance(second, bool):
-        return isinstance(first, bool) and isinstance(second, bool) and first == second
-    if _is_number(first) or _is_number(second):
-        return _is_number(first) and _is_number(second) and first == second
-    if first is None or second is None:
-        return first is None and second is None
-    if isinstance(first, str) or isinstance(second, str):
-        return isinstance(first, str) and isinstance(second, str) and first == second
-    if isinstance(first, list) or isinstance(second, list):
-        return (
-            isinstance(first, list)
-            and isinstance(second, list)
-            and len(first) == len(second)
-            and all(_json_values_equal(left, right) for left, right in zip(first, second))
-        )
-    if isinstance(first, dict) or isinstance(second, dict):
-        return (
-            isinstance(first, dict)
-            and isinstance(second, dict)
-            and set(first) == set(second)
-            and all(_json_values_equal(first[key], second[key]) for key in first)
-        )
-    return type(first) is type(second) and first == second
-
-
-def _json_subset_match(actual, expected):
-    if isinstance(expected, dict):
-        return isinstance(actual, dict) and all(
-            key in actual and _json_subset_match(actual[key], value)
-            for key, value in expected.items()
-        )
-    if isinstance(expected, list):
-        return (
-            isinstance(actual, list)
-            and len(actual) == len(expected)
-            and all(_json_subset_match(left, right) for left, right in zip(actual, expected))
-        )
-    return _json_values_equal(actual, expected)
-
-
-def _json_contains(actual, expected):
-    if isinstance(actual, str):
-        return isinstance(expected, str) and expected in actual
-    if isinstance(actual, list):
-        return any(_json_subset_match(item, expected) for item in actual)
-    if isinstance(actual, dict):
-        return isinstance(expected, dict) and _json_subset_match(actual, expected)
-    return False
-
-
-def _compact_verification_value(value):
-    try:
-        encoded = json.dumps(
-            value, ensure_ascii=True, sort_keys=True, separators=(",", ":")
-        )
-    except (TypeError, ValueError):
-        text = repr(value)
-        return {
-            "preview": text[:600],
-            "truncated": len(text) > 600,
-            "non_json": True,
-        }
-    if len(encoded) <= 600:
-        return value
-    return {
-        "preview": encoded[:600],
-        "truncated": True,
-        "original_chars": len(encoded),
-    }
-
-
-def evaluate_expectations(result, expectation):
-    checks = []
-    for path, spec in expectation.items():
-        exists, actual = _lookup_result_path(result, path)
-        if isinstance(spec, dict) and spec and any(key.startswith("$") for key in spec):
-            operators = spec
-        else:
-            operators = {"$eq": spec}
-        for operator, expected in operators.items():
-            passed = False
-            reason = None
-            if operator == "$exists":
-                passed = exists is expected
-                if not passed:
-                    reason = "existence_mismatch"
-            elif not exists:
-                reason = "path_missing"
-            elif operator == "$eq":
-                passed = _json_values_equal(actual, expected)
-                if not passed:
-                    reason = "value_mismatch"
-            elif operator == "$ne":
-                passed = not _json_values_equal(actual, expected)
-                if not passed:
-                    reason = "values_equal"
-            elif operator == "$in":
-                passed = any(_json_values_equal(actual, item) for item in expected)
-                if not passed:
-                    reason = "value_not_in_expected_list"
-            elif operator == "$contains":
-                passed = _json_contains(actual, expected)
-                if not passed:
-                    reason = "value_not_contained"
-            elif operator in ("$gt", "$gte", "$lt", "$lte"):
-                passed = _is_number(actual) and not isinstance(actual, bool) and {
-                    "$gt": actual > expected,
-                    "$gte": actual >= expected,
-                    "$lt": actual < expected,
-                    "$lte": actual <= expected,
-                }[operator]
-                if not passed:
-                    reason = "comparison_false_or_incompatible_type"
-            checks.append({
-                "path": path,
-                "operator": operator,
-                "expected": _compact_verification_value(expected),
-                "actual": (
-                    _compact_verification_value(actual)
-                    if exists else {"missing": True}
-                ),
-                "passed": bool(passed),
-                "reason": reason,
-            })
-    return checks, all(check["passed"] for check in checks)
-
-
-def verify_step_result(result, expectation=_EXPECTATION_MISSING, semantic_failure=False):
-    declared = expectation is not _EXPECTATION_MISSING
-    checks = []
-    expectations_passed = True
-    if declared:
-        checks, expectations_passed = evaluate_expectations(result, expectation)
-    result_failed = not isinstance(result, dict) or result.get("ok") is False or semantic_failure
-    if result_failed or (declared and not expectations_passed):
-        status = "failed"
-    elif declared:
-        status = "confirmed"
-    else:
-        status = "unverified"
-    verification = {
-        "status": status,
-        "declared": declared,
-        "checks": checks,
-    }
-    if result_failed:
-        verification["reason"] = "step_failed"
-    return verification
-
-
-def resolve_step_refs(value, variables):
-    if isinstance(value, str) and value.startswith("$"):
-        current = variables
-        for part in value[1:].split("."):
-            if isinstance(current, dict):
-                current = current[part]
-            elif isinstance(current, list):
-                current = current[int(part)]
-            else:
-                raise KeyError("cannot resolve reference: %s" % value)
-        return current
-    if isinstance(value, list):
-        return [resolve_step_refs(item, variables) for item in value]
-    if isinstance(value, dict):
-        return {key: resolve_step_refs(item, variables) for key, item in value.items()}
-    return value
-
-
 class EventBus:
     def __init__(self, max_events=2000):
         self.events = collections.deque(maxlen=max_events)
@@ -1264,742 +789,8 @@ class EventBus:
                 self.condition.wait(max(0.02, deadline - time.monotonic()))
 
 
-class DraftMonitor:
-    """Resident UIA monitor for the latest unsent editable draft."""
-
-    def __init__(self, daemon, config):
-        self.daemon = daemon
-        self.window_hwnd = int(config["window_hwnd"]) if config.get("window_hwnd") is not None else None
-        self.window_title_contains = str(config.get("window_title_contains") or "").strip() or None
-        if self.window_hwnd is None and self.window_title_contains is None:
-            raise AgentRequestError(
-                "draft monitor requires window_hwnd or window_title_contains",
-                kind="window_matcher_required",
-                hint="Provide the target chat window by stable handle or title.",
-            )
-        self.interval = float(config.get("interval", 0.10))
-        if not math.isfinite(self.interval) or self.interval < 0.10 or self.interval > 10.0:
-            raise ValueError("draft monitor interval must be between 0.10 and 10.0 seconds")
-        self.idle_interval = float(config.get(
-            "idle_interval",
-            max(DEFAULT_DRAFT_IDLE_INTERVAL_S, self.interval),
-        ))
-        if (
-            not math.isfinite(self.idle_interval)
-            or self.idle_interval < self.interval
-            or self.idle_interval > MAX_DRAFT_IDLE_INTERVAL_S
-        ):
-            raise ValueError(
-                "draft monitor idle_interval must be between interval and %.1f seconds"
-                % MAX_DRAFT_IDLE_INTERVAL_S
-            )
-        self.condition = threading.Condition()
-        self.stop_event = threading.Event()
-        self.thread = threading.Thread(target=self._run, name="draft-monitor", daemon=True)
-        self.revision = 0
-        self.acknowledged_revision = 0
-        self.current = None
-        self.samples = 0
-        self.last_error = None
-        self.selection = {}
-        self.resolved_hwnd = self.window_hwnd
-        self.started_ms = now_ms()
-        self.polling_mode = "active"
-        self.current_interval = self.interval
-        self._wake_generation = 0
-        self._waiters = 0
-
-    def start(self):
-        self.thread.start()
-
-    def stop(self):
-        self.stop_event.set()
-        with self.condition:
-            self.condition.notify_all()
-        if self.thread.is_alive():
-            self.thread.join(timeout=2.0)
-
-    def wake_for_activity(self):
-        """Wake an idle poll sleep so active work gets the fast cadence immediately."""
-        with self.condition:
-            self._wake_generation += 1
-            self.condition.notify_all()
-
-    def _daemon_work_active(self):
-        checker = getattr(self.daemon, "draft_monitor_should_poll_fast", None)
-        if not callable(checker):
-            return False
-        try:
-            return bool(checker())
-        except Exception:
-            return False
-
-    def _poll_policy(self):
-        with self.condition:
-            waiters = self._waiters
-        if waiters > 0 or self.unacknowledged_draft() is not None or self._daemon_work_active():
-            return "active", self.interval
-        return "idle", self.idle_interval
-
-    def _run(self):
-        inspector = None
-        previous_error = None
-        while not self.stop_event.is_set():
-            started = time.perf_counter()
-            event = None
-            error_text = None
-            try:
-                info = self.daemon.find_window_info(
-                    title_contains=self.window_title_contains,
-                    window_hwnd=self.window_hwnd,
-                )
-                resolved_hwnd = int(info["hwnd"])
-                self.resolved_hwnd = resolved_hwnd
-                if inspector is None:
-                    inspector = BASE.UIAInspector()
-                editable = inspector.editable_projection_for_hwnd(resolved_hwnd)
-                if not editable:
-                    raise RuntimeError("no visible non-password editable control found")
-
-                # Chromium exposes the whole page as a large Document node.
-                # Prefer actual Edit controls so a composer is not displaced by
-                # the page/document value; fall back to Document only for apps
-                # that expose no Edit control at all.
-                edit_controls = [
-                    item for item in editable
-                    if int(item.get("control_type", 50004) or 0) == 50004
-                ]
-                candidates = edit_controls or [
-                    item for item in editable
-                    if int(item.get("control_type", 0) or 0) == 50030
-                ]
-                if not candidates:
-                    raise RuntimeError("no usable visible edit control found")
-
-                def area(item):
-                    rect = item.get("rect") or [0, 0, 0, 0]
-                    return max(0, rect[2] - rect[0]) * max(0, rect[3] - rect[1])
-
-                window_rect = list(info.get("rect") or [0, 0, 0, 0])
-                win_left, win_top, win_right, win_bottom = [int(v) for v in window_rect]
-                win_width = max(1, win_right - win_left)
-                win_height = max(1, win_bottom - win_top)
-
-                def visible_area(item):
-                    rect = item.get("rect") or [0, 0, 0, 0]
-                    left = max(win_left, int(rect[0]))
-                    top = max(win_top, int(rect[1]))
-                    right = min(win_right, int(rect[2]))
-                    bottom = min(win_bottom, int(rect[3]))
-                    return max(0, right - left) * max(0, bottom - top)
-
-                rows = []
-                for item in candidates:
-                    full_area = area(item)
-                    shown_area = visible_area(item)
-                    coverage = float(shown_area) / float(full_area) if full_area else 0.0
-                    rows.append((item, shown_area, coverage))
-                focused_rows = [row for row in rows if row[0].get("focused") and row[1] > 0]
-                fully_visible = [row for row in rows if row[2] >= 0.85 and row[1] > 0]
-                bottom_threshold = win_bottom - max(160.0, win_height * 0.20)
-                bottom_rows = []
-                for item, shown_area, _coverage in fully_visible:
-                    rect = item.get("rect") or [0, 0, 0, 0]
-                    if int(rect[3]) >= bottom_threshold and int(rect[2]) - int(rect[0]) >= 80:
-                        bottom_rows.append((item, shown_area, _coverage))
-                if focused_rows:
-                    pool = focused_rows
-                    selection_reason = "focused_edit"
-                elif bottom_rows:
-                    pool = bottom_rows
-                    selection_reason = "bottom_docked_edit"
-                elif fully_visible:
-                    pool = fully_visible
-                    selection_reason = "fully_visible_edit"
-                else:
-                    pool = rows
-                    selection_reason = "largest_edit_fallback"
-                selected, selected_visible_area, selected_coverage = max(pool, key=lambda row: row[1])
-                self.selection = {
-                    "reason": selection_reason,
-                    "rect": list(selected.get("rect") or []),
-                    "focused": bool(selected.get("focused", False)),
-                    "visible_area": int(selected_visible_area),
-                    "visible_coverage": round(float(selected_coverage), 4),
-                    "candidate_count": len(rows),
-                }
-                raw_value = str(selected.get("value") or "")
-                value = raw_value.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
-                captured_ms = now_ms()
-                with self.condition:
-                    self.samples += 1
-                    previous = self.current or {}
-                    changed = self.current is None or value != previous.get("value")
-                    if changed:
-                        self.revision += 1
-                        event = {
-                            "type": "draft",
-                            "window_hwnd": resolved_hwnd,
-                            "revision": self.revision,
-                            "priority": 1000,
-                            "priority_class": "latest_unsent_draft",
-                            "is_latest": True,
-                            "is_unstable_draft": True,
-                            "supersedes_previous": bool(self.current is not None),
-                            "value": value,
-                            "length": len(value),
-                            "focused": bool(selected.get("focused", False)),
-                            "rect": list(selected.get("rect") or []),
-                            "center": list(selected.get("center") or []),
-                            "truncated": bool(selected.get("value_truncated", False)),
-                            "captured_ms": captured_ms,
-                        }
-                        self.current = dict(event)
-                    else:
-                        self.current = dict(previous)
-                        self.current.update({
-                            "focused": bool(selected.get("focused", False)),
-                            "rect": list(selected.get("rect") or []),
-                            "center": list(selected.get("center") or []),
-                            "last_seen_ms": captured_ms,
-                            "samples": self.samples,
-                        })
-                    self.last_error = None
-                    self.condition.notify_all()
-                previous_error = None
-            except Exception as error:
-                error_text = "%s: %s" % (type(error).__name__, error)
-                with self.condition:
-                    self.last_error = error_text
-                    self.condition.notify_all()
-                if error_text != previous_error:
-                    self.daemon.events.publish({
-                        "type": "draft_monitor_error",
-                        "window_hwnd": self.window_hwnd,
-                        "window_title_contains": self.window_title_contains,
-                        "error": error_text,
-                    })
-                previous_error = error_text
-                inspector = None
-            if event is not None:
-                self.daemon.events.publish(event)
-            polling_mode, poll_interval = self._poll_policy()
-            with self.condition:
-                self.polling_mode = polling_mode
-                self.current_interval = poll_interval
-                wake_generation = self._wake_generation
-                if self._waiters > 0:
-                    self.condition.notify_all()
-            delay = poll_interval - (time.perf_counter() - started)
-            if delay > 0 and not self.stop_event.is_set():
-                with self.condition:
-                    if self._wake_generation == wake_generation:
-                        self.condition.wait(delay)
-
-    def wait_for_draft(self, after_revision, timeout):
-        after_revision = int(after_revision)
-        deadline = time.monotonic() + max(0.0, float(timeout))
-        with self.condition:
-            self._waiters += 1
-            self._wake_generation += 1
-            self.condition.notify_all()
-            try:
-                while True:
-                    if self.current is not None and self.revision > after_revision:
-                        return {
-                            "satisfied": True,
-                            "draft": dict(self.current),
-                            "revision": self.revision,
-                        }
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0 or self.stop_event.is_set():
-                        return {
-                            "satisfied": False,
-                            "draft": dict(self.current) if self.current else None,
-                            "revision": self.revision,
-                        }
-                    self.condition.wait(remaining)
-            finally:
-                self._waiters = max(0, self._waiters - 1)
-                self.condition.notify_all()
-
-    def acknowledge_current(self, revision=None):
-        with self.condition:
-            target = self.revision if revision is None else min(self.revision, int(revision))
-            if target > self.acknowledged_revision:
-                self.acknowledged_revision = target
-            return self.acknowledged_revision
-
-    def unacknowledged_draft(self):
-        with self.condition:
-            current = dict(self.current) if self.current else None
-            if (
-                current is not None
-                and str(current.get("value") or "").strip()
-                and self.revision > self.acknowledged_revision
-            ):
-                return current
-            return None
-
-    def status(self):
-        with self.condition:
-            current = dict(self.current) if self.current else None
-            return {
-                "enabled": True,
-                "window_hwnd": self.window_hwnd,
-                "resolved_hwnd": self.resolved_hwnd,
-                "window_title_contains": self.window_title_contains,
-                "interval": self.interval,
-                "active_interval": self.interval,
-                "idle_interval": self.idle_interval,
-                "polling_mode": self.polling_mode,
-                "current_interval": self.current_interval,
-                "revision": self.revision,
-                "acknowledged_revision": self.acknowledged_revision,
-                "pending_intervention": bool(
-                    current is not None
-                    and str(current.get("value") or "").strip()
-                    and self.revision > self.acknowledged_revision
-                ),
-                "current": current,
-                "selection": dict(self.selection),
-                "samples": self.samples,
-                "last_error": self.last_error,
-                "running": self.thread.is_alive(),
-                "started_ms": self.started_ms,
-            }
 
 
-class RegionWatcher:
-    def __init__(self, daemon, watch_id, params):
-        self.daemon = daemon
-        self.id = watch_id
-        requested_region = parse_region(params.get("region"))
-        if requested_region is None:
-            raise AgentRequestError(
-                "watch_start requires region",
-                kind="missing_parameter",
-                details={"parameter": "region"},
-                hint="Provide [x,y,width,height]; coordinates are screen-absolute unless a window matcher is also supplied.",
-            )
-        self.window_title_contains = params.get("window_title_contains")
-        self.window_hwnd = int(params["window_hwnd"]) if params.get("window_hwnd") is not None else None
-        self.follow_window = bool(params.get("follow_window", True))
-        self.window_relative_region = list(requested_region) if (self.window_hwnd is not None or self.window_title_contains) else None
-        self.region = list(requested_region)
-        self.tracked_hwnd = None
-        self.target_window = None
-        self.window_binding_revision = 0
-        if self.window_hwnd is not None or self.window_title_contains:
-            info = daemon.find_window_info(self.window_title_contains, window_hwnd=self.window_hwnd)
-            self._apply_window_info(info, emit_rebind=False)
-        self.grid = parse_grid(params.get("grid", [16, 10]))
-        self.interval = max(0.03, float(params.get("interval", 0.1)))
-        self.ttl_s = float(params.get("ttl_s", DEFAULT_WATCHER_TTL_S))
-        if (
-            not math.isfinite(self.ttl_s)
-            or self.ttl_s < MIN_WATCHER_TTL_S
-            or self.ttl_s > MAX_WATCHER_TTL_S
-        ):
-            raise ValueError(
-                "watcher ttl_s must be between %.2f and %.0f seconds"
-                % (MIN_WATCHER_TTL_S, MAX_WATCHER_TTL_S)
-            )
-        self.started_monotonic = time.monotonic()
-        self.expires_monotonic = self.started_monotonic + self.ttl_s
-        self.emit_every = max(0, int(params.get("emit_every", 1)))
-        self.min_corr = float(params.get("min_corr", 0.45))
-        self.max_mae = float(params.get("max_mae", 24.0))
-        self.lock = threading.Condition()
-        self.stop_event = threading.Event()
-        self.thread = threading.Thread(target=self._run, name="watch-%s" % watch_id, daemon=True)
-        self.seq = 0
-        self.reference = None
-        self._reference_array = None
-        self._comparator = None
-        self.reference_meta = None
-        self.verify_enabled = False
-        self.last = None
-        self.last_match = None
-        self.last_error = None
-        self.fatal_error = None
-        self.started_ms = now_ms()
-        self.stopped_reason = None
-        self._idle_cursor = None
-        self._idle_foreground_hwnd = None
-        self._idle_foreground_title = None
-
-    def _apply_window_info(self, info, emit_rebind=True):
-        left, top = int(info["rect"][0]), int(info["rect"][1])
-        old_region = list(self.region)
-        self.region = [
-            left + self.window_relative_region[0],
-            top + self.window_relative_region[1],
-            self.window_relative_region[2],
-            self.window_relative_region[3],
-        ]
-        self.tracked_hwnd = int(info["hwnd"])
-        previous_target = self.target_window or {}
-        matched_by = info.get("matched_by") or previous_target.get("matched_by")
-        if not matched_by:
-            matched_by = "window_hwnd" if self.window_hwnd is not None else "window_title_contains"
-        self.target_window = {
-            "hwnd": self.tracked_hwnd,
-            "title": info.get("title", ""),
-            "pid": int(info.get("pid", 0) or 0),
-            "rect": list(info.get("rect") or []),
-            "foreground": bool(info.get("foreground", False)),
-            "matched_by": matched_by,
-            "match_count": int(info.get("match_count", previous_target.get("match_count", 1)) or 1),
-        }
-        if old_region != self.region:
-            if emit_rebind:
-                self.window_binding_revision += 1
-                self.daemon.events.publish({
-                    "type": "watch_rebind",
-                    "watch_id": self.id,
-                    "target_hwnd": self.tracked_hwnd,
-                    "old_region": old_region,
-                    "new_region": list(self.region),
-                    "revision": self.window_binding_revision,
-                })
-
-    def _refresh_tracked_window(self):
-        if self.tracked_hwnd is None or not self.follow_window:
-            return None
-        available, reason = window_availability(self.tracked_hwnd)
-        if not available:
-            return {"reason": reason}
-        try:
-            info = BASE.describe_window(self.tracked_hwnd)
-        except Exception as error:
-            return {"reason": "window_describe_failed", "error": str(error)}
-        rect = list(info.get("rect") or [])
-        if len(rect) != 4 or rect[2] <= rect[0] or rect[3] <= rect[1]:
-            return {"reason": "window_geometry_unavailable", "window": info}
-        self._apply_window_info(info, emit_rebind=True)
-        return None
-
-    def _window_lost_error(self, unavailable):
-        details = dict(unavailable)
-        details["target_hwnd"] = self.tracked_hwnd
-        details["target_window"] = self.target_window
-        return AgentRequestError(
-            "watched window is unavailable: %s" % unavailable.get("reason"),
-            kind="watched_window_unavailable",
-            details=details,
-            hint="Refresh list_windows and start a new watcher after the target is visible.",
-            retryable=True,
-        )
-
-    def start(self):
-        self.thread.start()
-
-    def stop(self, reason="manual"):
-        with self.lock:
-            if self.stopped_reason is None:
-                self.stopped_reason = reason
-        self.stop_event.set()
-        with self.lock:
-            self.lock.notify_all()
-        if self.thread.is_alive():
-            self.thread.join(timeout=1.5)
-        with self.lock:
-            self.lock.notify_all()
-
-    def _run(self):
-        try:
-            self._run_loop()
-        finally:
-            remover = getattr(self.daemon, "_remove_watcher_if_current", None)
-            if callable(remover):
-                remover(self.id, self)
-
-    def _expire(self):
-        error = AgentRequestError(
-            "watcher exceeded ttl_s=%.3f" % self.ttl_s,
-            kind="watcher_expired",
-            details={
-                "watch_id": self.id,
-                "ttl_s": self.ttl_s,
-                "age_ms": int((time.monotonic() - self.started_monotonic) * 1000.0),
-            },
-            hint="Start a new watcher when verification is needed again, or request a larger ttl_s when starting it.",
-            retryable=True,
-        )
-        serialized = serialize_error(error)
-        with self.lock:
-            self.fatal_error = serialized
-            self.last_error = serialized["message"]
-            self.stopped_reason = "ttl_expired"
-            self.stop_event.set()
-            self.lock.notify_all()
-        self.daemon.events.publish({
-            "type": "watch_expired",
-            "watch_id": self.id,
-            "ttl_s": self.ttl_s,
-            "error": serialized,
-        })
-
-    def _run_loop(self):
-        previous = None
-        while not self.stop_event.is_set():
-            started = time.perf_counter()
-            if time.monotonic() >= self.expires_monotonic:
-                self._expire()
-                break
-            try:
-                unavailable = self._refresh_tracked_window()
-                if unavailable:
-                    lost_error = self._window_lost_error(unavailable)
-                    serialized = serialize_error(lost_error)
-                    with self.lock:
-                        self.fatal_error = serialized
-                        self.last_error = serialized["message"]
-                        self.stopped_reason = "watched_window_unavailable"
-                        self.stop_event.set()
-                        self.lock.notify_all()
-                    self.daemon.events.publish({
-                        "type": "watch_error",
-                        "watch_id": self.id,
-                        "error": serialized,
-                    })
-                    break
-                pixels = self.daemon.capture_fingerprint_array(self.region, self.grid)
-                mean = float(pixels.mean())
-                if previous is None or previous.shape != pixels.shape:
-                    motion = 0.0
-                else:
-                    motion = float(
-                        np.abs(pixels.astype(np.int16) - previous.astype(np.int16)).mean()
-                    )
-                previous = pixels
-                cursor = BASE.cursor_position()
-                foreground_hwnd = int(BASE.user32.GetForegroundWindow() or 0)
-                if self.daemon.is_idle_from_agent_input(0.18):
-                    if foreground_hwnd == self._idle_foreground_hwnd and self._idle_foreground_title is not None:
-                        foreground_title = self._idle_foreground_title
-                    else:
-                        foreground_title = BASE.window_title(foreground_hwnd) if foreground_hwnd else ""
-                    current_cursor = (int(cursor[0]), int(cursor[1]))
-                    if self._idle_cursor is not None and current_cursor != self._idle_cursor:
-                        dx = current_cursor[0] - self._idle_cursor[0]
-                        dy = current_cursor[1] - self._idle_cursor[1]
-                        if abs(dx) + abs(dy) >= 2:
-                            event = {
-                                "type": "interference",
-                                "kind": "idle_pointer_motion",
-                                "watch_id": self.id,
-                                "from": list(self._idle_cursor),
-                                "to": list(current_cursor),
-                                "delta": [dx, dy],
-                                "foreground_title": foreground_title,
-                            }
-                            self.daemon.events.publish(self.daemon.decorate_idle_interference_event(event))
-                    if self._idle_foreground_hwnd is not None and foreground_hwnd != self._idle_foreground_hwnd:
-                        event = {
-                            "type": "interference",
-                            "kind": "idle_foreground_change",
-                            "watch_id": self.id,
-                            "from_title": self._idle_foreground_title,
-                            "to_title": foreground_title,
-                            "to_hwnd": foreground_hwnd,
-                        }
-                        self.daemon.events.publish(self.daemon.decorate_idle_interference_event(event))
-                    self._idle_cursor = current_cursor
-                    self._idle_foreground_hwnd = foreground_hwnd
-                    self._idle_foreground_title = foreground_title
-                else:
-                    # Reset baseline after agent input so our own motion is never classified as external.
-                    foreground_title = BASE.window_title(foreground_hwnd) if foreground_hwnd else ""
-                    self._idle_cursor = (int(cursor[0]), int(cursor[1]))
-                    self._idle_foreground_hwnd = foreground_hwnd
-                    self._idle_foreground_title = foreground_title
-                event = None
-                iteration_error = None
-                with self.lock:
-                    self.seq += 1
-                    seq = self.seq
-                    result = None
-                    matched = None
-                    if self.verify_enabled and self._comparator is not None:
-                        if self._reference_array is not None and len(self._reference_array) == len(pixels):
-                            result = self._comparator.compare(pixels)
-                            matched = result["correlation"] >= self.min_corr and result["mae"] <= self.max_mae
-                        else:
-                            iteration_error = "fingerprint shape mismatch"
-                    self.last_match = matched
-                    self.last = {
-                        "id": self.id,
-                        "seq": seq,
-                        "t_ms": now_ms(),
-                        "region": list(self.region),
-                        "grid": list(self.grid),
-                        "mean": round(mean, 3),
-                        "motion": round(motion, 3),
-                        "position": [int(cursor[0]), int(cursor[1])],
-                        "verify_enabled": self.verify_enabled,
-                        "reference": self.reference_meta,
-                        "metrics": result,
-                        "match": matched,
-                    }
-                    changed = matched != getattr(self, "_last_emitted_match", None) and matched is not None
-                    self._last_emitted_match = matched
-                    should_emit = self.emit_every > 0 and (seq % self.emit_every == 0 or changed)
-                    if should_emit:
-                        event = {
-                            "type": "watch",
-                            "watch_id": self.id,
-                            "seq": seq,
-                            "t_ms": now_ms(),
-                            "mean": round(mean, 3),
-                            "motion": round(motion, 3),
-                            "position": [int(cursor[0]), int(cursor[1])],
-                        }
-                        if self.tracked_hwnd is not None:
-                            event["target_hwnd"] = self.tracked_hwnd
-                        if result is not None:
-                            event.update({
-                                "mae": result["mae"],
-                                "correlation": result["correlation"],
-                                "similarity": result["similarity"],
-                                "match": bool(matched),
-                            })
-                    self.lock.notify_all()
-                if event is not None:
-                    self.daemon.publish_watch_event(event)
-                self.last_error = iteration_error
-            except Exception as error:
-                error_text = "%s: %s" % (type(error).__name__, error)
-                changed = error_text != self.last_error
-                self.last_error = error_text
-                if changed:
-                    self.daemon.events.publish({
-                        "type": "watch_error",
-                        "watch_id": self.id,
-                        "error": serialize_error(error),
-                    })
-            delay = self.interval - (time.perf_counter() - started)
-            remaining_ttl = max(0.0, self.expires_monotonic - time.monotonic())
-            delay = min(delay, remaining_ttl)
-            if delay > 0:
-                self.stop_event.wait(delay)
-
-    def set_reference(self):
-        unavailable = self._refresh_tracked_window()
-        if unavailable:
-            raise self._window_lost_error(unavailable)
-        deadline = time.monotonic() + 2.0
-        with self.lock:
-            while self.last is None and time.monotonic() < deadline:
-                self.lock.wait(0.05)
-            if self.last is None:
-                raise RuntimeError("watcher has not captured a frame yet")
-            region = list(self.region)
-            grid = list(self.grid)
-        # Capture outside the watcher lock so status/wait calls stay responsive.
-        pixels = self.daemon.capture_fingerprint_array(region, grid)
-        comparator = FingerprintComparator(pixels)
-        with self.lock:
-            self._reference_array = pixels
-            self._comparator = comparator
-            self.reference = pixels.tolist()
-            self.reference_meta = {
-                "seq": self.seq,
-                "t_ms": now_ms(),
-                "position": list(self.last["position"]),
-                "mean": round(float(pixels.mean()), 3),
-                "region": region,
-                "grid": grid,
-            }
-            return dict(self.reference_meta)
-
-    def configure_verify(self, enabled, min_corr=None, max_mae=None, emit_every=None):
-        with self.lock:
-            if enabled and self.reference is None:
-                raise AgentRequestError(
-                    "watch_reference is required before enabling verification",
-                    kind="watch_reference_required",
-                    hint="Call watch_reference with this watcher id first, then enable watch_verify.",
-                )
-            self.verify_enabled = bool(enabled)
-            if min_corr is not None:
-                self.min_corr = float(min_corr)
-            if max_mae is not None:
-                self.max_mae = float(max_mae)
-            if emit_every is not None:
-                self.emit_every = max(0, int(emit_every))
-            self._last_emitted_match = None
-            return {
-                "watch_id": self.id,
-                "verify_enabled": self.verify_enabled,
-                "min_corr": self.min_corr,
-                "max_mae": self.max_mae,
-                "emit_every": self.emit_every,
-            }
-
-    def _status_unlocked(self):
-        return {
-            "id": self.id,
-            "coordinate_space": "screen_px",
-            "region": list(self.region),
-            "window_relative_region": list(self.window_relative_region) if self.window_relative_region else None,
-            "follow_window": self.follow_window,
-            "target_window": dict(self.target_window) if self.target_window else None,
-            "window_binding_revision": self.window_binding_revision,
-            "grid": list(self.grid),
-            "interval": self.interval,
-            "ttl_s": self.ttl_s,
-            "age_ms": max(0, int((time.monotonic() - self.started_monotonic) * 1000.0)),
-            "remaining_ms": max(0, int((self.expires_monotonic - time.monotonic()) * 1000.0)),
-            "emit_every": self.emit_every,
-            "verify_enabled": self.verify_enabled,
-            "min_corr": self.min_corr,
-            "max_mae": self.max_mae,
-            "reference": self.reference_meta,
-            "last": self.last,
-            "last_error": self.last_error,
-            "fatal_error": self.fatal_error,
-            "running": self.thread.is_alive(),
-            "stopped_reason": self.stopped_reason,
-        }
-
-    def status(self):
-        with self.lock:
-            return self._status_unlocked()
-
-    @staticmethod
-    def _condition_satisfied(state, condition, threshold):
-        if state is None:
-            return False
-        if condition == "match":
-            return state.get("match") is True
-        if condition == "mismatch":
-            return state.get("match") is False
-        if condition == "motion_gt":
-            return state.get("motion", 0.0) > float(threshold if threshold is not None else 1.0)
-        if condition == "mean_gt":
-            return state.get("mean", 0.0) > float(threshold if threshold is not None else 100.0)
-        if condition == "mean_lt":
-            return state.get("mean", 255.0) < float(threshold if threshold is not None else 100.0)
-        return False
-
-    def wait_for_condition(self, condition, threshold, timeout, interrupt_check=None):
-        deadline = time.monotonic() + max(0.0, float(timeout))
-        with self.lock:
-            while True:
-                if interrupt_check is not None:
-                    interrupt_check()
-                fatal = self.fatal_error if (self.fatal_error and self.stop_event.is_set()) else None
-                satisfied = self._condition_satisfied(self.last, condition, threshold)
-                remaining = deadline - time.monotonic()
-                if satisfied or fatal is not None or remaining <= 0:
-                    return {
-                        "satisfied": bool(satisfied),
-                        "fatal_error": fatal,
-                        "watcher": self._status_unlocked(),
-                    }
-                self.lock.wait(min(remaining, 0.05))
 
 
 class AgentDaemon:
@@ -2010,6 +801,9 @@ class AgentDaemon:
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         self.started_at = time.time()
         self.stop_event = threading.Event()
+        self.capability_assist = CapabilityAssistManager()
+        self.capability_auto_advanced = False
+        self.observations = ObservationCoordinator()
         self.events = EventBus()
         self.camera = None
         self.last_frame = None
@@ -2058,11 +852,26 @@ class AgentDaemon:
         self.last_idle_context_monotonic = 0.0
         self.observation_lock = threading.RLock()
         self.observation_baselines = collections.OrderedDict()
+        self.deferred_observation_lock = threading.RLock()
+        self.deferred_observations = collections.OrderedDict()
         self.draft_monitor_lock = threading.RLock()
         self.draft_monitor = None
         self.draft_monitor_config = {}
         self.draft_monitor_path = self.runtime_dir / "draft_monitor.json"
         self.draft_monitor_restore_error = None
+        self.session_blocker_path = self.runtime_dir / "session_blockers.json"
+        self.session_blocker_registry = SessionBlockerRegistry(
+            self.session_blocker_path,
+            exists=lambda hwnd: bool(BASE.user32.IsWindow(int(hwnd))),
+            is_minimized=lambda hwnd: bool(BASE.user32.IsIconic(int(hwnd))),
+            restore=self._restore_session_blocker_window,
+        )
+        self.session_blocker_recovery = self.session_blocker_registry.restore_orphans(
+            "startup_recovery"
+        )
+        self.session_owner_lock = threading.RLock()
+        self.active_native_session_id = None
+        self.active_native_session_touched = 0.0
         self.visual_lock = threading.RLock()
         self.visual_world = None
         self.visual_config = {}
@@ -2102,6 +911,338 @@ class AgentDaemon:
         self._restore_visual_autopilot()
         self._restore_draft_monitor()
         self._restore_workspace_follower()
+        self._capability_lease_thread = threading.Thread(
+            target=self._capability_lease_loop,
+            name="capability-lease-reaper",
+            daemon=True,
+        )
+        self._capability_lease_thread.start()
+
+    def _capability_lease_loop(self):
+        while not self.stop_event.wait(1.0):
+            released = self.capability_assist.expire()
+            if released is not None:
+                self._release_capability_lease(released)
+
+    def _release_capability_lease(self, lease):
+        if not isinstance(lease, dict):
+            return
+        for watch_id in list((lease.get("auto_watchers") or {}).values()):
+            with self.watchers_lock:
+                watcher = self.watchers.pop(str(watch_id), None)
+            if watcher is not None:
+                watcher.stop("task_expired")
+        for name in list(lease.get("ephemeral_skills") or []):
+            try:
+                self.visual_skill_manager.delete(str(name))
+            except Exception:
+                pass
+
+    def _expire_capability_task(self):
+        released = self.capability_assist.expire()
+        if released is not None:
+            self._release_capability_lease(released)
+
+    def _merge_capability_assist(self, response, adopted=None, hints=None):
+        if not isinstance(response, dict):
+            return
+        assist = response.get("capability_assist")
+        if not isinstance(assist, dict):
+            assist = {}
+        state = self.capability_assist.status()
+        assist.update({
+            "scope": "active_task_only",
+            "storage": "memory_only",
+            "model_calls": False,
+            "task": state.get("task"),
+        })
+        existing_adopted = list(assist.get("adopted") or [])
+        for item in adopted or []:
+            if not isinstance(item, dict):
+                continue
+            signature = json.dumps(item, ensure_ascii=True, sort_keys=True)
+            if all(
+                json.dumps(current, ensure_ascii=True, sort_keys=True) != signature
+                for current in existing_adopted
+            ):
+                existing_adopted.append(item)
+        if existing_adopted:
+            assist["adopted"] = existing_adopted
+        existing_hints = list(assist.get("hints") or [])
+        for item in hints or []:
+            if item not in existing_hints:
+                existing_hints.append(item)
+        if existing_hints:
+            assist["hints"] = existing_hints[:2]
+        if assist or "capability_assist" in response:
+            response["capability_assist"] = assist
+
+    def _auto_ui_projection(self, window_hwnd):
+        # Mocked inspectors in tests and integrations are not real class
+        # objects; leave those call paths completely unchanged.
+        if not isinstance(BASE.UIAInspector, type):
+            return None
+        return self.capability_assist.projection(BASE.UIAInspector, int(window_hwnd))
+
+    def _auto_capability_watcher(self, snapshot, response_adopted):
+        target = snapshot.get("target_window") or {}
+        hwnd = target.get("hwnd")
+        region = snapshot.get("region")
+        if hwnd is None or not region:
+            return
+        image = snapshot.get("image")
+        digest = None
+        if isinstance(image, str) and image:
+            digest = hashlib.sha256(image.encode("ascii", "ignore")).hexdigest()
+        decision = self.capability_assist.note_observation(
+            int(hwnd), region, image_digest=digest,
+            readiness=snapshot.get("readiness"),
+        )
+        if not decision or not decision.get("watcher_needed"):
+            return
+        with self.watchers_lock:
+            if len(self.watchers) >= MAX_ACTIVE_WATCHERS:
+                return
+        window_rect = target.get("rect") or []
+        watch_params = {
+            "region": list(region),
+            "interval": 0.25,
+            "ttl_s": min(120.0, DEFAULT_WATCHER_TTL_S),
+        }
+        if len(window_rect) == 4:
+            relative = [
+                int(region[0]) - int(window_rect[0]),
+                int(region[1]) - int(window_rect[1]),
+                int(region[2]),
+                int(region[3]),
+            ]
+            watch_params = {
+                "window_hwnd": int(hwnd),
+                "region": relative,
+                "follow_window": True,
+                "interval": 0.25,
+                "ttl_s": min(120.0, DEFAULT_WATCHER_TTL_S),
+            }
+        try:
+            created = self.watch_start(watch_params)
+        except Exception:
+            return
+        watch_id = str(created.get("watch_id") or "")
+        if watch_id:
+            self.capability_assist.mark_auto_watcher(
+                decision["watcher_key"], watch_id
+            )
+            response_adopted.append({
+                "capability": "auto_watcher",
+                "method": "watch_start",
+                "watch_id": watch_id,
+                "reason": "same ROI was observed twice without a usable transition",
+                "ephemeral": True,
+            })
+
+    def _auto_capability_map(self, snapshot, response_adopted):
+        context = snapshot.get("visual_context") or {}
+        decision = self.capability_assist.map_observation(
+            context.get("focus") or []
+        )
+        if not decision:
+            return
+        with self.visual_lock:
+            world = self.visual_world
+        if world is None or not world.status().get("running"):
+            return
+        name = decision["name"]
+        if decision.get("known"):
+            state = self.capability_assist.status().get("task") or {}
+            if name in (state.get("auto_maps") or []):
+                return
+            try:
+                self.visual_map_store.load(name, world)
+            except Exception:
+                return
+            self.capability_assist.mark_map_loaded(decision["signature"], name)
+            response_adopted.append({
+                "capability": "auto_map_loaded",
+                "method": "visual_map_load",
+                "name": name,
+                "reason": "a stable annotated map exists from an earlier task",
+                "ephemeral": False,
+            })
+            return
+        if not decision.get("ready"):
+            return
+        try:
+            self.visual_map_store.get(name)
+            reused = True
+        except Exception:
+            reused = False
+        try:
+            if not reused:
+                self.visual_map_store.save(
+                    name,
+                    world,
+                    description="Task-scoped automatic map of stable annotated regions.",
+                    origin="auto",
+                    automatic=True,
+                    include_stale=False,
+                )
+            self.capability_assist.mark_map_saved(
+                decision["signature"], name
+            )
+        except Exception:
+            return
+        response_adopted.append({
+            "capability": "auto_map_reused" if reused else "auto_map_saved",
+            "method": "visual_map_load" if reused else "visual_map_save",
+            "name": name,
+            "reason": "the same stable annotated geometry was observed twice",
+            "ephemeral": False,
+        })
+
+    def _auto_capability_batch(self, params, response, response_adopted):
+        if params.get("stage") or params.get("stop_on_error") is False:
+            return
+        decision = self.capability_assist.note_batch(
+            params.get("steps"), bool(response.get("ok"))
+        )
+        if not decision or not decision.get("ready"):
+            return
+        definition = decision["definition"]
+        try:
+            self.visual_skill_manager.define(definition)
+        except Exception:
+            return
+        self.capability_assist.mark_ephemeral_skill(decision["name"])
+        response_adopted.append({
+            "capability": "ephemeral_skill_compiled",
+            "method": "visual_skill_define",
+            "name": decision["name"],
+            "reason": "an identical bounded action batch was observed three times",
+            "ephemeral": True,
+        })
+
+    def _run_capability_batch_through_skill(self, reuse, params):
+        with self.visual_lock:
+            world = self.visual_world
+        if world is None or not world.status().get("running"):
+            return None
+        started = time.perf_counter()
+        bindings = {}
+        if reuse.get("target_hwnd") is not None:
+            bindings["window_hwnd"] = int(reuse["target_hwnd"])
+        try:
+            run = self.visual_skill_manager.run(
+                str(reuse["name"]), bindings=bindings
+            )
+        except Exception:
+            # No action was started, so the ordinary batch path is safe.
+            return None
+        run_id = str(run.get("run_id") or "")
+        deadline = time.monotonic() + 35.0
+        state = run
+        while True:
+            state = self.visual_skill_manager.status(run_id)
+            if state.get("status") in ("completed", "failed", "stopped"):
+                break
+            if time.monotonic() >= deadline:
+                try:
+                    state = self.visual_skill_manager.stop(run_id)
+                except Exception:
+                    pass
+                break
+            draft = self._pending_draft()
+            if draft is not None:
+                try:
+                    state = self.visual_skill_manager.stop(run_id)
+                except Exception:
+                    pass
+                break
+            time.sleep(0.03)
+        results = []
+        failed_count = 0
+        for item in state.get("results") or []:
+            result = item.get("result")
+            verification = verify_step_result(result)
+            if verification["status"] == "failed":
+                failed_count += 1
+            results.append({
+                "index": item.get("index"),
+                "method": item.get("type"),
+                "result": result,
+                "verification": verification,
+            })
+        summary = state.get("verification") or {}
+        response = {
+            "ok": state.get("status") == "completed",
+            "aborted": state.get("status") in ("failed", "stopped"),
+            "failed_count": failed_count,
+            "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
+            "results": results,
+            "verification": {
+                "status": summary.get("status", "unverified"),
+                "confirmed_count": 0,
+                "unverified_count": sum(
+                    item["verification"]["status"] == "unverified"
+                    for item in results
+                ),
+                "failed_count": failed_count,
+                "last_step_status": (
+                    results[-1]["verification"]["status"] if results else None
+                ),
+            },
+            "capability_assist": {
+                "adopted": [{
+                    "capability": "ephemeral_skill_reused",
+                    "method": "visual_skill_run",
+                    "name": reuse["name"],
+                    "run_id": run_id,
+                    "reason": "the submitted batch exactly matches a compiled task-scoped skill",
+                    "ephemeral": True,
+                }]
+            },
+        }
+        if state.get("error") is not None:
+            response["error"] = state["error"]
+        return response
+
+    def _capability_decorate_response(self, method, params, response):
+        if not isinstance(response, dict):
+            return response
+        if not self.capability_auto_advanced:
+            return response
+        adopted = []
+        try:
+            self._expire_capability_task()
+            if method == "snapshot" and response.get("ok"):
+                snapshot = response.get("snapshot") or {}
+                target = snapshot.get("target_window") or {}
+                if target.get("hwnd") is not None:
+                    projection = self._auto_ui_projection(int(target["hwnd"]))
+                    if projection is not None:
+                        snapshot["ui_projection"] = projection
+                        adopted.append({
+                            "capability": "auto_ui_projection",
+                            "method": "ui_tree",
+                            "window_hwnd": int(target["hwnd"]),
+                            "reason": "targeted snapshot can provide a bounded semantic projection",
+                            "ephemeral": False,
+                        })
+                self._auto_capability_watcher(snapshot, adopted)
+                self._auto_capability_map(snapshot, adopted)
+            elif method == "batch" and response.get("ok"):
+                self._auto_capability_batch(params, response, adopted)
+            existing = response.get("capability_assist") or {}
+            adopted = list(existing.get("adopted") or []) + adopted
+            # Make newly adopted capabilities visible to the pure hint router
+            # before asking it which existing method would help next.
+            self._merge_capability_assist(response, adopted, [])
+            hints = self.capability_assist.hints_for(method, params, response)
+            self._merge_capability_assist(response, adopted, hints)
+        except Exception:
+            # Capability assistance must never change the success or error
+            # semantics of the underlying RPC.
+            pass
+        return response
 
     def _persist_draft_monitor_config(self):
         with self.draft_monitor_lock:
@@ -2115,14 +1256,7 @@ class AgentDaemon:
 
     @staticmethod
     def _normalize_draft_monitor_config(config):
-        normalized = dict(config)
-        interval = float(normalized.get("interval", 0.10))
-        normalized["interval"] = interval
-        normalized["idle_interval"] = float(normalized.get(
-            "idle_interval",
-            max(DEFAULT_DRAFT_IDLE_INTERVAL_S, interval),
-        ))
-        return normalized
+        return normalize_draft_monitor_config(config)
 
     def _stop_draft_monitor_locked(self):
         monitor = self.draft_monitor
@@ -2132,35 +1266,7 @@ class AgentDaemon:
 
     @staticmethod
     def _normalize_workspace_follower_config(config):
-        normalized = dict(config)
-        normalized["enabled"] = bool(normalized.get("enabled", True))
-        if normalized.get("agent_hwnd") is not None:
-            normalized["agent_hwnd"] = int(normalized["agent_hwnd"])
-            if normalized["agent_hwnd"] <= 0:
-                raise ValueError("agent_hwnd must be a positive window handle")
-        title = str(normalized.get("agent_title_contains") or "").strip()
-        normalized["agent_title_contains"] = title or None
-        normalized["interval"] = float(normalized.get("interval", 0.25))
-        if (
-            not math.isfinite(normalized["interval"])
-            or normalized["interval"] < 0.10
-            or normalized["interval"] > 5.0
-        ):
-            raise ValueError("workspace follower interval must be 0.10..5.0 seconds")
-        normalized["stable_polls"] = int(normalized.get("stable_polls", 2))
-        if normalized["stable_polls"] < 1 or normalized["stable_polls"] > 10:
-            raise ValueError("workspace follower stable_polls must be 1..10")
-        normalized["right_edge_tolerance"] = int(
-            normalized.get("right_edge_tolerance", 40)
-        )
-        if (
-            normalized["right_edge_tolerance"] < 4
-            or normalized["right_edge_tolerance"] > 80
-        ):
-            raise ValueError(
-                "workspace follower right_edge_tolerance must be 4..80"
-            )
-        return normalized
+        return normalize_workspace_follower_config(config)
 
     def _persist_workspace_follower_config(self):
         with self.workspace_follower_lock:
@@ -2283,48 +1389,7 @@ class AgentDaemon:
 
     @staticmethod
     def _normalize_visual_autopilot_config(config):
-        normalized = dict(DEFAULT_VISUAL_AUTOPILOT_CONFIG)
-        source = dict(config or {})
-        unknown = set(source) - set(normalized)
-        if unknown:
-            raise ValueError("unknown visual autopilot settings: %s" % ", ".join(sorted(unknown)))
-        normalized.update(source)
-        for key in ("enabled", "pause_fullscreen", "include_in_snapshot"):
-            if not isinstance(normalized[key], bool):
-                raise ValueError("%s must be boolean" % key)
-        interval = float(normalized["interval_s"])
-        idle = float(normalized["idle_interval_s"])
-        if not math.isfinite(interval) or interval < 0.20 or interval > 5.0:
-            raise ValueError("visual autopilot interval_s must be 0.20..5.0")
-        if not math.isfinite(idle) or idle < interval or idle > 30.0:
-            raise ValueError("visual autopilot idle_interval_s must be interval_s..30.0")
-        analysis_width = int(normalized["analysis_width"])
-        if analysis_width < 64 or analysis_width > 960:
-            raise ValueError("visual autopilot analysis_width must be 64..960")
-        stable_ms = float(normalized["stable_ms"])
-        if not math.isfinite(stable_ms) or stable_ms < 0 or stable_ms > 3600000:
-            raise ValueError("visual autopilot stable_ms must be 0..3600000")
-        history = int(normalized["history"])
-        if history < 1 or history > 2000:
-            raise ValueError("visual autopilot history must be 1..2000")
-        max_regions = int(normalized["max_regions"])
-        if max_regions < 1 or max_regions > 48:
-            raise ValueError("visual autopilot max_regions must be 1..48")
-        max_watchers = int(normalized["max_watchers"])
-        if max_watchers < 1 or max_watchers > 32:
-            raise ValueError("visual autopilot max_watchers must be 1..32")
-        return {
-            "enabled": normalized["enabled"],
-            "interval_s": interval,
-            "idle_interval_s": idle,
-            "analysis_width": analysis_width,
-            "stable_ms": stable_ms,
-            "history": history,
-            "max_regions": max_regions,
-            "max_watchers": max_watchers,
-            "pause_fullscreen": normalized["pause_fullscreen"],
-            "include_in_snapshot": normalized["include_in_snapshot"],
-        }
+        return normalize_visual_autopilot_config(config)
 
     def _persist_visual_autopilot_config(self):
         with self.visual_autopilot_lock:
@@ -2579,10 +1644,10 @@ class AgentDaemon:
                 "enabled": True,
                 "window_hwnd": existing.get("window_hwnd"),
                 "window_title_contains": existing.get("window_title_contains"),
-                "interval": existing.get("interval", 0.10),
+                "interval": existing.get("interval", DEFAULT_DRAFT_ACTIVE_INTERVAL_S),
                 "idle_interval": existing.get(
                     "idle_interval",
-                    max(DEFAULT_DRAFT_IDLE_INTERVAL_S, float(existing.get("interval", 0.10))),
+                    DEFAULT_DRAFT_IDLE_INTERVAL_S,
                 ),
             }
             if "window_hwnd" in params:
@@ -2592,13 +1657,17 @@ class AgentDaemon:
                 config["window_title_contains"] = title or None
             if "interval" in params:
                 config["interval"] = float(params["interval"])
-                if "idle_interval" not in params:
+                if "idle_interval" not in params and config.get("idle_interval") is not None:
                     config["idle_interval"] = max(
                         float(config["interval"]),
                         float(config["idle_interval"]),
                     )
             if "idle_interval" in params:
-                config["idle_interval"] = float(params["idle_interval"])
+                raw_idle = params["idle_interval"]
+                config["idle_interval"] = (
+                    None if raw_idle is None or raw_idle is False
+                    else float(raw_idle)
+                )
             config = self._normalize_draft_monitor_config(config)
             if config["window_hwnd"] is None and not config["window_title_contains"]:
                 raise AgentRequestError(
@@ -2898,6 +1967,27 @@ class AgentDaemon:
             "metadata": metadata or {},
         }
         return self._store_context_record(record)
+
+    def _capture_action_post_observation(self, before, metadata=None):
+        after = self._capture_observation_context(
+            "after_action", metadata=metadata or {}
+        )
+        if before is not None:
+            record = self._record_context_comparison(
+                "action", before, after, metadata=metadata or {}
+            )
+            comparison = record.get("comparison")
+            context_id = record.get("id")
+        else:
+            comparison = {"available": False, "reason": "no_before_baseline"}
+            context_id = after.get("id")
+        return {
+            "context_id": context_id,
+            "captured_ms": after.get("captured_ms"),
+            "comparison": comparison,
+            "cursor": after.get("cursor"),
+            "foreground": after.get("foreground"),
+        }
 
     def get_context(self, params):
         context_id = params.get("id")
@@ -3485,6 +2575,10 @@ class AgentDaemon:
     def foreground_hwnd():
         return int(BASE.user32.GetForegroundWindow() or 0)
 
+    @staticmethod
+    def window_availability(hwnd):
+        return window_availability(hwnd)
+
     def find_window_info(
         self,
         title_contains=None,
@@ -3831,6 +2925,179 @@ class AgentDaemon:
             self.observation_baselines.move_to_end(key)
             return sample.copy()
 
+    @staticmethod
+    def _target_occluders(target_window, region):
+        """Return visible windows above target that overlap the captured region."""
+        target_hwnd = int((target_window or {}).get("hwnd") or 0)
+        if target_hwnd <= 0 or region is None:
+            return []
+        rx, ry, rw, rh = [int(value) for value in region]
+        rx2, ry2 = rx + rw, ry + rh
+        occluders = []
+        found_target = False
+        for hwnd in BASE.visible_top_windows():
+            if int(hwnd) == target_hwnd:
+                found_target = True
+                break
+            try:
+                info = BASE.describe_window(int(hwnd))
+                rect = [int(value) for value in (info.get("rect") or [])]
+            except Exception:
+                continue
+            if len(rect) != 4:
+                continue
+            left, top = max(rx, rect[0]), max(ry, rect[1])
+            right, bottom = min(rx2, rect[2]), min(ry2, rect[3])
+            if right - left < 8 or bottom - top < 8:
+                continue
+            occluders.append([left, top, right, bottom])
+        return occluders if found_target else []
+
+    @staticmethod
+    def _observation_sources_pending(sources):
+        return any(
+            (sources.get(name) or {}).get("status") == "pending"
+            for name in ("uia", "ocr")
+        )
+
+    @staticmethod
+    def _apply_observation_sources(snapshot, sources, visual_context=None):
+        snapshot = snapshot or {}
+        observation = snapshot.setdefault("observation", {})
+        observation["sources"] = {
+            "uia": copy.deepcopy(sources.get("uia") or {}),
+            "ocr": copy.deepcopy(sources.get("ocr") or {}),
+            "visual": copy.deepcopy(
+                visual_context if visual_context is not None else observation.get("sources", {}).get("visual")
+            ),
+        }
+        coverage = observation.setdefault("coverage", {})
+        coverage["uia_nodes"] = int((sources.get("uia") or {}).get("element_count") or 0)
+        coverage["ocr_lines"] = int((sources.get("ocr") or {}).get("line_count") or 0)
+        missing = []
+        if not snapshot.get("has_image"):
+            missing.append("image")
+        uia_status = (sources.get("uia") or {}).get("status")
+        ocr_status = (sources.get("ocr") or {}).get("status")
+        if uia_status not in ("ok", "skipped"):
+            missing.append("semantic_tree")
+        if ocr_status not in ("ok", "skipped"):
+            missing.append("text_boxes")
+        if observation.get("sources", {}).get("visual") is None:
+            missing.append("visual_world")
+        observation["missing"] = missing
+        observation["enrichment_pending"] = (
+            uia_status == "pending" or ocr_status == "pending"
+        )
+
+    def _deferred_observation_response(self, params):
+        observation_id = str(params.get("observation_id") or "")
+        with self.deferred_observation_lock:
+            record = self.deferred_observations.get(observation_id)
+            if record is None:
+                raise AgentRequestError(
+                    "deferred observation is not available",
+                    kind="observation_not_found",
+                    details={"observation_id": observation_id},
+                    retryable=True,
+                )
+            self.deferred_observations.move_to_end(observation_id)
+            snapshot = copy.deepcopy(record["snapshot"])
+            snapshot["observation"]["observation_id"] = observation_id
+            snapshot["observation"]["enrichment_complete"] = bool(record["complete"])
+            timings = dict(snapshot.get("observation", {}).get("timings_ms") or {})
+            timings["deferred_enrichment_ms"] = record.get("enrichment_ms")
+            snapshot["observation"]["timings_ms"] = dict(timings)
+        if params.get("include_image") is False:
+            snapshot.pop("image", None)
+            snapshot["has_image"] = False
+            snapshot["image_omitted"] = True
+        return {
+            "ok": True,
+            "snapshot": snapshot,
+            "timings_ms": timings,
+            "observation_lookup": True,
+        }
+
+    def _finish_deferred_enrichment(self, observation_id, image_bytes,
+                                    inspector_factory, hwnd, profile_key):
+        started = time.perf_counter()
+        try:
+            deadline = time.monotonic() + 3.0
+            while True:
+                sources = self.observations.observe(
+                    image_bytes,
+                    inspector_factory=inspector_factory,
+                    hwnd=hwnd,
+                    uia_budget_s=0.25,
+                    ocr_budget_s=0.20,
+                    profile_key=profile_key,
+                )
+                if not self._observation_sources_pending(sources) or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.05)
+            elapsed = round((time.perf_counter() - started) * 1000.0, 2)
+            with self.deferred_observation_lock:
+                record = self.deferred_observations.get(observation_id)
+                if record is None:
+                    return
+                record["sources"] = copy.deepcopy(sources)
+                self._apply_observation_sources(record["snapshot"], sources)
+                record["complete"] = not self._observation_sources_pending(sources)
+                record["enrichment_ms"] = elapsed
+        except Exception as error:
+            with self.deferred_observation_lock:
+                record = self.deferred_observations.get(observation_id)
+                if record is not None:
+                    record["snapshot"]["observation"]["enrichment_error"] = "%s: %s" % (
+                        type(error).__name__, error
+                    )
+                    record["complete"] = True
+
+    def _defer_observation(self, snapshot, image_bytes, inspector_factory,
+                           hwnd, profile_key, visual_context):
+        sources = self.observations.peek(
+            image_bytes,
+            inspector_factory=inspector_factory,
+            hwnd=hwnd,
+            profile_key=profile_key,
+        )
+        self._apply_observation_sources(snapshot, sources, visual_context=visual_context)
+        if image_bytes:
+            observation_id = hashlib.sha256(image_bytes).hexdigest()
+        else:
+            observation_id = hashlib.sha256(
+                (str(snapshot.get("captured_ms")) + json.dumps(sources, sort_keys=True)).encode("utf-8")
+            ).hexdigest()
+        snapshot["observation"]["observation_id"] = observation_id
+        snapshot["observation"]["enrichment_complete"] = not self._observation_sources_pending(sources)
+        needs_enrichment = self._observation_sources_pending(sources)
+        with self.deferred_observation_lock:
+            previous = self.deferred_observations.get(observation_id)
+            already_started = bool(previous and previous.get("enrichment_started"))
+            record = {
+                "snapshot": copy.deepcopy(snapshot),
+                "sources": copy.deepcopy(sources),
+                "complete": not needs_enrichment,
+                "enrichment_started": already_started,
+                "enrichment_ms": previous.get("enrichment_ms") if previous else 0.0,
+            }
+            self.deferred_observations[observation_id] = record
+            self.deferred_observations.move_to_end(observation_id)
+            while len(self.deferred_observations) > 8:
+                self.deferred_observations.popitem(last=False)
+            start = needs_enrichment and not already_started
+            if start:
+                record["enrichment_started"] = True
+        if start:
+            threading.Thread(
+                target=self._finish_deferred_enrichment,
+                args=(observation_id, image_bytes, inspector_factory, hwnd, profile_key),
+                name="deferred-observation-%s" % observation_id[:8],
+                daemon=True,
+            ).start()
+        return sources
+
     def _capture_ready_frame(self, region, timeout, params, reference_sample=None):
         poll_interval = float(params.get("poll_interval", 0.12))
         wait_timeout = float(params.get("wait_timeout", 4.0))
@@ -3979,6 +3246,10 @@ class AgentDaemon:
         return last_frame, report
 
     def snapshot(self, params):
+        snapshot_started = time.perf_counter()
+        snapshot_timings = {}
+        if params.get("observation_id") is not None:
+            return self._deferred_observation_response(params)
         region = parse_region(params.get("region"))
         window_rect = None
         target_window = None
@@ -4007,6 +3278,17 @@ class AgentDaemon:
             if x2 <= x1 or y2 <= y1:
                 raise ValueError("window has no visible intersection with the primary screen")
             region = [x1, y1, x2 - x1, y2 - y1]
+        observation_hwnd = int(target_window["hwnd"]) if target_window else None
+        if (
+            self.capability_auto_advanced
+            and observation_hwnd is not None
+            and region is not None
+        ):
+            released = self.capability_assist.touch(
+                observation_hwnd, region=region
+            )
+            if released is not None:
+                self._release_capability_lease(released)
         timeout = float(params.get("timeout", 2.5))
         max_width = int(params.get("max_width", 960))
         quality = int(params.get("quality", 58))
@@ -4022,8 +3304,10 @@ class AgentDaemon:
         include_image = bool(params.get("include_image", True))
         encoded = None
         readiness = None
-        observation_hwnd = int(target_window["hwnd"]) if target_window else None
+        automatic_observations = []
+        occlusion = {"masked": False, "regions": [], "coverage_ratio": 0.0}
         if include_image:
+            capture_started = time.perf_counter()
             if params.get("wait_ready") or params.get("skip_loading_frames"):
                 reference_sample = None
                 if observation_hwnd is not None and region is not None:
@@ -4037,10 +3321,75 @@ class AgentDaemon:
                     reference_sample=reference_sample,
                 )
             else:
-                with self.camera_lock:
-                    frame_copy = self._copy_capture_region_locked(region, timeout=timeout)
+                reference_sample = None
+                if observation_hwnd is not None and region is not None:
+                    reference_sample = self._get_observation_baseline(
+                        observation_hwnd, region
+                    )
+                auto_wait = bool(
+                    self.capability_auto_advanced
+                    and self.capability_assist.should_auto_wait(
+                        observation_hwnd,
+                        region,
+                        reference_sample is not None,
+                    )
+                )
+                if auto_wait:
+                    frame_copy, readiness = self._capture_ready_frame(
+                        region,
+                        timeout,
+                        {
+                            "wait_timeout": min(1.5, timeout),
+                            "poll_interval": 0.12,
+                            "min_ready_frames": 2,
+                            "ready_quiet_ms": 250.0,
+                            "stable_loading_grace": 0.75,
+                        },
+                        reference_sample=reference_sample,
+                    )
+                    readiness["automatic"] = True
+                    readiness["budget_s"] = min(1.5, timeout)
+                    automatic_observations.append({
+                        "capability": "auto_wait_ready",
+                        "method": "snapshot",
+                        "reason": "a same-window baseline exists after a recent action",
+                        "budget_s": min(1.5, timeout),
+                        "ephemeral": True,
+                    })
+                else:
+                    with self.camera_lock:
+                        frame_copy = self._copy_capture_region_locked(region, timeout=timeout)
+            snapshot_timings["capture_ms"] = round(
+                (time.perf_counter() - capture_started) * 1000.0, 2
+            )
+            if params.get("exclude_occluders") and target_window is not None and region is not None:
+                mask_started = time.perf_counter()
+                occluders = self._target_occluders(target_window, region)
+                if occluders:
+                    mask = np.zeros(frame_copy.shape[:2], dtype=bool)
+                    for left, top, right, bottom in occluders:
+                        x1 = max(0, left - int(region[0]))
+                        y1 = max(0, top - int(region[1]))
+                        x2 = min(frame_copy.shape[1], right - int(region[0]))
+                        y2 = min(frame_copy.shape[0], bottom - int(region[1]))
+                        if x2 > x1 and y2 > y1:
+                            mask[y1:y2, x1:x2] = True
+                    if mask.any():
+                        frame_copy[mask] = 0
+                        occlusion = {
+                            "masked": True,
+                            "regions": occluders,
+                            "coverage_ratio": round(float(mask.mean()), 6),
+                        }
+                snapshot_timings["occlusion_masking_ms"] = round(
+                    (time.perf_counter() - mask_started) * 1000.0, 2
+                )
+            encode_started = time.perf_counter()
             encoded = BASE.encode_frame(
                 frame_copy, region=None, max_width=max_width, quality=quality, fmt=fmt
+            )
+            snapshot_timings["encode_ms"] = round(
+                (time.perf_counter() - encode_started) * 1000.0, 2
             )
             if observation_hwnd is not None and region is not None:
                 if readiness is None or readiness.get("ready"):
@@ -4087,10 +3436,387 @@ class AgentDaemon:
                 "image_width": encoded["image_width"],
                 "image_height": encoded["image_height"],
             })
-        return {"ok": True, "snapshot": snapshot}
+        image_bytes = None
+        if encoded is not None:
+            data_url = str(encoded.get("image") or "")
+            if "," in data_url:
+                try:
+                    candidate = base64.b64decode(data_url.split(",", 1)[1], validate=True)
+                except Exception:
+                    candidate = b""
+                if len(candidate) >= 100 and (
+                    candidate.startswith(b"\xff\xd8") or candidate.startswith(b"\x89PNG")
+                ):
+                    image_bytes = candidate
+        inspector_factory = (
+            BASE.UIAInspector
+            if (
+                isinstance(BASE.UIAInspector, type)
+                and target_window is not None
+                and bool(target_window.get("class_name"))
+            )
+            else None
+        )
+        profile_key = None
+        if target_window is not None:
+            profile_key = (
+                int(target_window.get("pid") or 0),
+                str(target_window.get("class_name") or ""),
+            )
+        observation = {
+            "schema_version": 1,
+            "scope": "single_response",
+            "storage": "memory_only",
+            "model_calls": False,
+            "occlusion": occlusion,
+            "captured_ms": snapshot.get("captured_ms"),
+            "timings_ms": dict(snapshot_timings),
+            "coverage": {
+                "image": encoded is not None,
+                "target_window": target_window is not None,
+                "uia_nodes": 0,
+                "ocr_lines": 0,
+                "visual_world": visual_context is not None,
+            },
+            "sources": {
+                "uia": {},
+                "ocr": {},
+                "visual": visual_context,
+            },
+            "missing": [],
+        }
+        snapshot["observation"] = observation
+        if params.get("defer_enrichment"):
+            self._defer_observation(
+                snapshot,
+                image_bytes,
+                inspector_factory,
+                observation_hwnd,
+                profile_key,
+                visual_context,
+            )
+            snapshot_timings["enrichment_ms"] = 0.0
+        else:
+            sources = self.observations.observe(
+                image_bytes,
+                inspector_factory=inspector_factory,
+                hwnd=observation_hwnd,
+                uia_budget_s=0.35,
+                ocr_budget_s=0.25,
+                profile_key=profile_key,
+            )
+            snapshot_timings["enrichment_ms"] = sources.pop("wait_ms", 0.0)
+            self._apply_observation_sources(snapshot, sources, visual_context=visual_context)
+        snapshot_timings["snapshot_total_ms"] = round(
+            (time.perf_counter() - snapshot_started) * 1000.0, 2
+        )
+        snapshot["observation"]["timings_ms"] = dict(snapshot_timings)
+        if params.get("defer_enrichment"):
+            observation_id = snapshot["observation"].get("observation_id")
+            with self.deferred_observation_lock:
+                record = self.deferred_observations.get(observation_id)
+                if record is not None:
+                    record["snapshot"]["observation"]["timings_ms"] = dict(snapshot_timings)
+        response = {
+            "ok": True,
+            "snapshot": snapshot,
+            "timings_ms": snapshot_timings,
+        }
+        if automatic_observations:
+            response["capability_assist"] = {
+                "adopted": automatic_observations,
+            }
+        return response
 
     def list_windows(self):
         return {"ok": True, "windows": self.visible_window_infos()}
+
+    @staticmethod
+    def _session_blocker_exists(hwnd):
+        try:
+            return bool(BASE.user32.IsWindow(int(hwnd)))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _session_blocker_minimized(hwnd):
+        try:
+            return bool(BASE.user32.IsIconic(int(hwnd)))
+        except Exception:
+            return False
+
+    def _minimize_session_blocker_window(self, hwnd):
+        hwnd = int(hwnd)
+        if not self._session_blocker_exists(hwnd):
+            return False
+        if self._session_blocker_minimized(hwnd):
+            return True
+        try:
+            BASE.user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+        except Exception:
+            return False
+        for _index in range(5):
+            if self._session_blocker_minimized(hwnd):
+                return True
+            time.sleep(0.03)
+        return False
+
+    def _restore_session_blocker_window(self, hwnd):
+        hwnd = int(hwnd)
+        if not self._session_blocker_exists(hwnd):
+            return False
+        if not self._session_blocker_minimized(hwnd):
+            return True
+        try:
+            BASE.user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
+        except Exception:
+            return False
+        for _index in range(5):
+            if not self._session_blocker_minimized(hwnd):
+                return True
+            time.sleep(0.03)
+        return False
+
+    def _claim_native_session(self, session_id):
+        with self.session_owner_lock:
+            previous = self.active_native_session_id
+            self.active_native_session_id = session_id
+            self.active_native_session_touched = time.monotonic()
+        if previous and previous != session_id:
+            self.session_blocker_registry.restore(previous, "superseded")
+            return previous
+        return None
+
+    def _assert_native_session(self, session_id):
+        session_id = str(session_id or "").strip()
+        if not session_id:
+            return False
+        expired = None
+        now = time.monotonic()
+        with self.session_owner_lock:
+            active = self.active_native_session_id
+            if active != session_id:
+                raise AgentRequestError(
+                    "desktop session was superseded by another session",
+                    kind="native_session_superseded",
+                    details={"session_id": session_id},
+                    hint="Reinitialize this desktop session before sending more input.",
+                    retryable=False,
+                )
+            if now - self.active_native_session_touched > NATIVE_SESSION_IDLE_TTL_S:
+                expired = active
+                self.active_native_session_id = None
+            else:
+                self.active_native_session_touched = now
+        if expired:
+            self.session_blocker_registry.restore(expired, "session_expired")
+            raise AgentRequestError(
+                "desktop session expired after inactivity",
+                kind="native_session_expired",
+                details={"session_id": session_id},
+                hint="Reinitialize the desktop session.",
+                retryable=True,
+            )
+        return True
+
+    def _native_session_active(self, session_id):
+        session_id = str(session_id or "").strip()
+        if not session_id:
+            return False
+        with self.session_owner_lock:
+            return (
+                self.active_native_session_id == session_id
+                and time.monotonic() - self.active_native_session_touched
+                <= NATIVE_SESSION_IDLE_TTL_S
+            )
+
+    def _native_session_status(self):
+        with self.session_owner_lock:
+            session_id = self.active_native_session_id
+            touched = self.active_native_session_touched
+        return {
+            "active_session_id": session_id,
+            "age_s": round(max(0.0, time.monotonic() - touched), 2) if session_id else None,
+            "idle_ttl_s": NATIVE_SESSION_IDLE_TTL_S,
+            "single_owner": True,
+        }
+
+    def restore_session(self, params=None):
+        params = params or {}
+        session_id = str(params.get("session_id") or "").strip()
+        if not session_id:
+            raise AgentRequestError(
+                "restore_session requires session_id",
+                kind="missing_parameter",
+                details={"parameter": "session_id"},
+            )
+        with self.session_owner_lock:
+            if self.active_native_session_id == session_id:
+                self.active_native_session_id = None
+                self.active_native_session_touched = 0.0
+        return self.session_blocker_registry.restore(
+            session_id,
+            reason=str(params.get("reason") or "release"),
+        )
+
+    def initialize_session(self, params=None):
+        """Resolve one target once, manage temporary blockers and seed fast input."""
+        params = params or {}
+        session_id = str(params.get("session_id") or "").strip()
+        if not session_id:
+            raise AgentRequestError(
+                "initialize_session requires session_id",
+                kind="missing_parameter",
+                details={"parameter": "session_id"},
+            )
+        superseded_session_id = self._claim_native_session(session_id)
+        window_hwnd = params.get("window_hwnd")
+        window_title = params.get("window_title_contains") or params.get("title_contains")
+        if (window_hwnd is None) == (not str(window_title or "").strip()):
+            raise AgentRequestError(
+                "initialize_session requires exactly one of window_hwnd or window_title_contains",
+                kind="invalid_window_matcher",
+                hint="Provide a stable window_hwnd or one unique title fragment.",
+            )
+        if window_hwnd is not None:
+            target = self.find_window_info(window_hwnd=int(window_hwnd))
+        else:
+            target = self.find_window_info(
+                title_contains=str(window_title),
+                exact_title=params.get("exact_title"),
+            )
+
+        agent = None
+        agent_title = params.get("agent_title_contains")
+        if not agent_title:
+            with self.workspace_follower_lock:
+                agent_title = (self.workspace_follower_config or {}).get(
+                    "agent_title_contains"
+                )
+        if agent_title:
+            try:
+                agent = self.find_window_info(
+                    title_contains=str(agent_title),
+                    include_minimized=True,
+                )
+            except Exception:
+                agent = None
+
+        self.session_blocker_registry.restore(session_id, "reinitialize")
+        windows = self.visible_window_infos()
+        blockers = select_session_blockers(
+            windows,
+            target,
+            agent=agent,
+            min_overlap_ratio=float(params.get("min_overlap_ratio", 0.05)),
+        )
+        minimized = []
+        blocked_results = []
+        try:
+            for blocker in blockers:
+                success = self._minimize_session_blocker_window(blocker["hwnd"])
+                blocked_results.append({
+                    **blocker,
+                    "status": "minimized" if success else "minimize_failed",
+                })
+                if success:
+                    minimized.append(blocker)
+            self.session_blocker_registry.register(session_id, minimized)
+
+            work_area = self._work_area_bounds()
+            layout_before = window_layout_state(target.get("rect") or [], work_area)
+            layout_repair = None
+            preferred_layout = (
+                "left_half"
+                if layout_before.get("kind") == "left_half"
+                else "right_half"
+            )
+            if not layout_before.get("valid") and agent is not None:
+                layout_repair = self.prepare_window({
+                    "window_hwnd": int(target["hwnd"]),
+                    "agent_hwnd": int(agent["hwnd"]),
+                    "preferred_layout": preferred_layout,
+                    "focus": False,
+                })
+                target = self.find_window_info(window_hwnd=int(target["hwnd"]))
+            self._bind_stage_window(
+                target,
+                agent=agent,
+                preferred_layout=preferred_layout,
+            )
+
+            foreground_before = self._foreground_classification(
+                target,
+                agent=agent,
+            )
+            managed_hwnds = [item["hwnd"] for item in minimized]
+            draft = self._pending_draft()
+            if foreground_before.get("role") == "target":
+                focus = {
+                    "ok": True,
+                    "focused": True,
+                    "method": "already_foreground",
+                    "foreground": foreground_before,
+                }
+            elif draft is not None:
+                focus = {
+                    "ok": False,
+                    "deferred": True,
+                    "reason": "draft_intervention_pending",
+                    "draft_revision": draft.get("revision"),
+                    "foreground": foreground_before,
+                }
+            elif foreground_allows_session_focus(
+                foreground_before,
+                target_hwnd=int(target["hwnd"]),
+                agent_hwnd=(int(agent["hwnd"]) if agent is not None else None),
+                managed_blocker_hwnds=managed_hwnds,
+            ) or foreground_before.get("role") == "agent":
+                focus = self._focus_window_internal(
+                    target,
+                    agent=agent,
+                    params={"focus_method": "set_foreground"},
+                )
+            else:
+                focus = {
+                    "ok": False,
+                    "deferred": True,
+                    "reason": "external_foreground_active",
+                    "foreground": foreground_before,
+                }
+            foreground_after = self._foreground_classification(
+                target,
+                agent=agent,
+            )
+            return {
+                "ok": True,
+                "session_id": session_id,
+                "superseded_session_id": superseded_session_id,
+                "target": target,
+                "agent": agent,
+                "work_area": work_area,
+                "layout_before": layout_before,
+                "layout_repair": layout_repair,
+                "foreground_before": foreground_before,
+                "focus": focus,
+                "foreground_after": foreground_after,
+                "blockers": blocked_results,
+                "managed_blockers": [
+                    {"hwnd": item["hwnd"], "title": item.get("title", "")}
+                    for item in minimized
+                ],
+                "restoration_owner": "session_release_or_daemon_recovery",
+            }
+        except Exception:
+            with self.session_owner_lock:
+                if self.active_native_session_id == session_id:
+                    self.active_native_session_id = None
+                    self.active_native_session_touched = 0.0
+            self.session_blocker_registry.restore(
+                session_id,
+                reason="initialization_failed",
+            )
+            raise
 
     def ui_tree(self, params):
         """Return a bounded UIA projection for one window.
@@ -5226,6 +4952,53 @@ class AgentDaemon:
         work_area = self._work_area_bounds()
         target_before = BASE.describe_window(target_hwnd)
         layout_before = window_layout_state(target_before.get("rect"), work_area)
+        # Foreground input does not need a full arrange/focus cycle when the
+        # target and agent already form a valid partition. All later draft,
+        # foreground, geometry and interference checks still run.
+        if (
+            not params.get("retry_layout")
+            and already_attempted
+            and foreground_before["role"] == "target"
+            and not layout_before.get("needs_repair", False)
+            and layout_before.get("kind") in ("left_half", "right_half", "fullscreen")
+        ):
+            agent_before_fast = BASE.describe_window(agent_hwnd)
+            fast_partition = two_window_partition_metrics(
+                agent_before_fast.get("rect"),
+                target_before.get("rect"),
+                work_area,
+            )
+            if layout_before.get("kind") == "fullscreen" or fast_partition.get("ok"):
+                fast_mode = (
+                    "fullscreen"
+                    if layout_before.get("kind") == "fullscreen"
+                    else "split"
+                )
+                with self.stage_lock:
+                    self.stage_mode = fast_mode
+                return {
+                    "ok": True,
+                    "fast_path": True,
+                    "mode": fast_mode,
+                    "target_fullscreen": fast_mode == "fullscreen",
+                    "target_layout_before": layout_before,
+                    "target_layout_after": layout_before,
+                    "layout_decision": "already_valid_foreground_fast_path",
+                    "target_arranged": None,
+                    "agent_placed": None,
+                    "split_fit": fast_partition if fast_mode == "split" else None,
+                    "cursor_restore": None,
+                    "foreground_before_hwnd": before_fg,
+                    "foreground_before": foreground_before,
+                    "foreground_after_hwnd": target_hwnd,
+                    "foreground_after_title": target.get("title"),
+                    "agent_before": agent,
+                    "agent_after": agent_before_fast,
+                    "target_after": target_before,
+                    "target_hwnd": target_hwnd,
+                    "config": config,
+                    "workspace_follow_sync": follow_sync,
+                }
         target_arranged = None
         repair_reason = None
         preferred_layout = str(
@@ -5567,6 +5340,8 @@ class AgentDaemon:
                 "auto_stage": bool(auto_stage and not self._in_staged_execution()),
                 "stage": None,
                 "event": threading.Event(),
+                "created_perf": time.perf_counter(),
+                "timings_ms": {},
             }
             self.jobs[job_id] = job
         thread = threading.Thread(target=self._run_job, args=(job,), name=job_id, daemon=True)
@@ -5577,28 +5352,64 @@ class AgentDaemon:
     def _run_job(self, job):
         # A daemon has one physical cursor and keyboard. Serialize complete
         # actions so concurrent async requests cannot interleave input streams.
+        queue_started = time.perf_counter()
         with self.action_lock:
+            job.setdefault("timings_ms", {})["queue_ms"] = round(
+                (time.perf_counter() - float(job.get("created_perf", queue_started))) * 1000.0,
+                2,
+            )
             try:
                 self._run_job_serialized(job)
             finally:
+                thinking_started = time.perf_counter()
                 if job.get("auto_stage"):
                     stage = dict(job.get("stage") or {})
                     try:
-                        stage_params = job.get("params") or {}
-                        thinking_params = {}
-                        for key in (
-                            "allow_foreground_takeover",
-                            "respect_external_foreground",
-                        ):
-                            if key in stage_params:
-                                thinking_params[key] = stage_params[key]
-                        stage["thinking"] = self.thinking_stage(thinking_params)
+                        entered = stage.get("entered") or {}
+                        entered_target = entered.get("target_hwnd")
+                        current_foreground = int(BASE.user32.GetForegroundWindow() or 0)
+                        native_session = self._native_session_active(
+                            (job.get("params") or {}).get("session_id")
+                        )
+                        fast_thinking = bool(native_session or (
+                            entered.get("fast_path")
+                            and entered_target is not None
+                            and current_foreground == int(entered_target)
+                        ))
+                        if fast_thinking:
+                            stage["thinking"] = {
+                                "ok": True,
+                                "fast_path": True,
+                                "skipped": True,
+                                "reason": (
+                                    "native_session_preserves_target_foreground"
+                                    if native_session
+                                    else "target_remained_foreground_after_action"
+                                ),
+                                "foreground_after_hwnd": current_foreground,
+                            }
+                        else:
+                            stage_params = job.get("params") or {}
+                            thinking_params = {}
+                            for key in (
+                                "allow_foreground_takeover",
+                                "respect_external_foreground",
+                            ):
+                                if key in stage_params:
+                                    thinking_params[key] = stage_params[key]
+                            stage["thinking"] = self.thinking_stage(thinking_params)
                     except Exception as error:
                         stage["thinking"] = {
                             "ok": False,
                             "error": serialize_error(error),
                         }
                     job["stage"] = stage
+                job.setdefault("timings_ms", {})["thinking_ms"] = round(
+                    (time.perf_counter() - thinking_started) * 1000.0, 2
+                )
+                job["timings_ms"]["total_ms"] = round(
+                    (time.perf_counter() - queue_started) * 1000.0, 2
+                )
                 job["event"].set()
                 self.events.publish({
                     "type": "job",
@@ -5611,6 +5422,7 @@ class AgentDaemon:
     def _run_job_serialized(self, job):
         params = job["params"]
         started = time.perf_counter()
+        job.setdefault("timings_ms", {})
         input_started = False
         try:
             with self.jobs_lock:
@@ -5627,6 +5439,9 @@ class AgentDaemon:
                     if key in params:
                         stage_params[key] = params[key]
                 stage_enter = self.execution_stage(stage_params)
+                job["timings_ms"]["execution_stage_ms"] = round(
+                    (time.perf_counter() - started) * 1000.0, 2
+                )
                 job["stage"] = {"entered": stage_enter}
                 if not stage_enter.get("ok"):
                     raise AgentRequestError(
@@ -5669,7 +5484,41 @@ class AgentDaemon:
                 except Exception as error:
                     context_capture_error = "%s: %s" % (type(error).__name__, error)
             target_hwnd = int(resolved_info["hwnd"]) if resolved_info else None
+            capability_target = resolved_info
+            if (
+                target_hwnd is None
+                and (
+                    params.get("window_hwnd") is not None
+                    or params.get("window_title_contains")
+                )
+            ):
+                try:
+                    capability_target = self.find_window_info(
+                        params.get("window_title_contains"),
+                        window_hwnd=params.get("window_hwnd"),
+                    )
+                    target_hwnd = int(capability_target["hwnd"])
+                except Exception:
+                    capability_target = None
             if target_hwnd is not None:
+                rect = list((capability_target or {}).get("rect") or [])
+                roi = None
+                if len(rect) == 4:
+                    roi = [
+                        int(rect[0]),
+                        int(rect[1]),
+                        int(rect[2]) - int(rect[0]),
+                        int(rect[3]) - int(rect[1]),
+                    ]
+                if self.capability_auto_advanced:
+                    released = self.capability_assist.touch(
+                        target_hwnd, region=roi
+                    )
+                    if released is not None:
+                        self._release_capability_lease(released)
+                    self.capability_assist.note_action(
+                        target_hwnd, op, params, job["id"], roi=roi
+                    )
                 self._ensure_visual_autopilot_target(target_hwnd)
             foreground_before_hwnd = int(BASE.user32.GetForegroundWindow() or 0)
             foreground_before_title = BASE.window_title(foreground_before_hwnd) if foreground_before_hwnd else ""
@@ -5745,6 +5594,7 @@ class AgentDaemon:
 
             self.begin_agent_input()
             input_started = True
+            input_started_at = time.perf_counter()
             action_draft_check = self._draft_check("during_%s" % op)
             action_draft_check()
             if op == "move":
@@ -5862,7 +5712,30 @@ class AgentDaemon:
             result["position_after"] = [int(cursor[0]), int(cursor[1])]
             if target_hwnd is not None and "window_telemetry" not in result:
                 result["window_telemetry"] = window_after_state()
+            if self._context_capture_enabled(params):
+                post_started = time.perf_counter()
+                try:
+                    result["post_observation"] = self._capture_action_post_observation(
+                        action_context or previous_action_context,
+                        metadata={"job_id": job["id"], "op": op},
+                    )
+                except Exception as observation_error:
+                    result["post_observation"] = {
+                        "available": False,
+                        "error": "%s: %s" % (
+                            type(observation_error).__name__, observation_error
+                        ),
+                    }
+                job["timings_ms"]["post_observation_ms"] = round(
+                    (time.perf_counter() - post_started) * 1000.0, 2
+                )
             result["elapsed_ms"] = round((time.perf_counter() - started) * 1000.0, 2)
+            job["timings_ms"]["input_to_result_ms"] = round(
+                (time.perf_counter() - input_started_at) * 1000.0, 2
+            )
+            job["timings_ms"]["serialized_ms"] = round(
+                (time.perf_counter() - started) * 1000.0, 2
+            )
             with self.jobs_lock:
                 job["result"] = result
                 job["status"] = "done"
@@ -5915,6 +5788,7 @@ class AgentDaemon:
         )}
         if include_event:
             view["event"] = job["event"]
+        view["timings_ms"] = dict(job.get("timings_ms") or {})
         return view
 
     def wait_job(self, job_id, timeout):
@@ -5943,6 +5817,8 @@ class AgentDaemon:
         return view
 
     def action(self, params, _rpc_auto_stage=True):
+        if params.get("session_id"):
+            self._assert_native_session(params.get("session_id"))
         op = str(params.get("op", "")).strip()
         if not op:
             raise AgentRequestError(
@@ -6005,6 +5881,7 @@ class AgentDaemon:
                 return False
             self.watchers.pop(watch_id, None)
             self.watchers_auto_removed += 1
+            self.capability_assist.forget_auto_watcher(watch_id)
             return True
 
     def _watcher(self, watch_id):
@@ -6052,6 +5929,7 @@ class AgentDaemon:
                 },
             }
         watcher.stop("manual")
+        self.capability_assist.forget_auto_watcher(watch_id)
         return {"ok": True, "watch_id": watch_id, "stopped": True}
 
     def wait_watch(self, params):
@@ -6139,6 +6017,12 @@ class AgentDaemon:
             },
             "draft_monitor": self._draft_monitor_status(),
             "workspace_follower": self.workspace_follower_status(),
+            "native_session": self._native_session_status(),
+            "session_initialization": {
+                "blocker_policy": "minimize_and_restore",
+                "startup_recovery": self.session_blocker_recovery,
+                **self.session_blocker_registry.status(),
+            },
             "context": context_state,
             "visual_world": self.visual_status()["visual_world"],
             "visual_autopilot": self.visual_autopilot_status(),
@@ -6148,6 +6032,8 @@ class AgentDaemon:
             "visual_maps": self.visual_map_store.list(),
             "visual_skills": self.visual_skill_manager.status(),
             "visual_reflexes": self.visual_reflex_manager.status(),
+            "capability_assist": self.capability_assist.status(),
+            "timings": self.observations.latency.snapshot(),
             "events_next": self.events.next_id,
         }
 
@@ -6198,9 +6084,35 @@ class AgentDaemon:
                     "scene ring; expired revisions are reported rather than fabricated"
                 ),
                 "visual_autopilot": (
-                    "enabled by default with low-frequency adaptive sampling; follows "
-                    "the follower split target, pauses for fullscreen overlays, and "
-                    "never replaces a manually started visual world"
+                    "enabled by default but never captures without a bound window "
+                    "target; starts only after the workspace follower or an active "
+                    "targeted observation/action selects a HWND; follows the split "
+                    "target, pauses for fullscreen overlays, reports owner and bound "
+                    "target, persists opt-out, and never replaces a manual visual world"
+                ),
+                "capability_autoadoption": (
+                    "legacy task watcher, automatic map, readiness and ephemeral-skill "
+                    "routing is disabled by default; those explicit RPC capabilities "
+                    "remain available, while normal snapshots use deterministic "
+                    "observation-source coordination without a model"
+                ),
+                "observation_bundle": (
+                    "targeted snapshots expose image, coordinates, UIA and local "
+                    "Windows OCR with independent soft budgets, cache age, stale and "
+                    "coverage status; missing sources are reported instead of labeled "
+                    "as successfully adopted"
+                ),
+                "automatic_input_boundary": (
+                    "observation enrichment never sends input; legacy automatic "
+                    "routing is inactive by default, and real input remains scoped to "
+                    "an explicit AI action with existing stage, draft, foreground and "
+                    "interference checks"
+                ),
+                "native_session_ownership": (
+                    "one daemon-wide active native MCP session owns foreground "
+                    "recovery and supercedes older session ids; stale sessions "
+                    "cannot dispatch input, and native sessions preserve the "
+                    "target foreground without automatic thinking-stage cursor return"
                 ),
                 "window_policy": (
                     "prepare_window resolves and binds a target, preserves a valid "
@@ -6235,14 +6147,25 @@ class AgentDaemon:
         }
 
     def handle(self, request):
+        request_started = time.perf_counter()
         method = str(request.get("method") or "") if isinstance(request, dict) else ""
+        params = request.get("params") or {} if isinstance(request, dict) else {}
         if method in DRAFT_ACTIVITY_EXEMPT_METHODS:
-            return self._handle(request)
-        self.begin_request_activity()
-        try:
-            return self._handle(request)
-        finally:
-            self.end_request_activity()
+            response = self._handle(request)
+        else:
+            self.begin_request_activity()
+            try:
+                response = self._handle(request)
+            finally:
+                self.end_request_activity()
+        response = self._capability_decorate_response(method, params, response)
+        elapsed_ms = round((time.perf_counter() - request_started) * 1000.0, 2)
+        self.observations.latency.record("rpc.%s" % (method or "unknown"), elapsed_ms)
+        if isinstance(response, dict):
+            timings = response.setdefault("timings_ms", {})
+            if isinstance(timings, dict):
+                timings["rpc_total_ms"] = elapsed_ms
+        return response
 
     def _handle(self, request):
         method = request.get("method")
@@ -6356,6 +6279,10 @@ class AgentDaemon:
             return self.wait_draft(params)
         if method == "ui_tree":
             return self.ui_tree(params)
+        if method == "initialize_session":
+            return self.initialize_session(params)
+        if method == "restore_session":
+            return self.restore_session(params)
         if method == "window_status":
             return self.window_status(params)
         if method == "prepare_window":
@@ -6423,6 +6350,16 @@ class AgentDaemon:
                         "execution_stage and thinking_stage automatically."
                     ),
                 )
+            if params.get("stop_on_error") is not False:
+                reusable = self.capability_assist.reusable_batch_skill(
+                    params.get("steps")
+                )
+                if reusable is not None:
+                    routed = self._run_capability_batch_through_skill(
+                        reusable, params
+                    )
+                    if routed is not None:
+                        return routed
             if "stage" not in params:
                 if batch_action_steps:
                     params = dict(params)
@@ -6660,6 +6597,15 @@ class AgentDaemon:
             self.server.shutdown()
 
     def close(self):
+        self.stop_event.set()
+        try:
+            self.session_blocker_registry.restore_all("daemon_shutdown")
+        except Exception:
+            pass
+        lease = self.capability_assist.close_task()
+        self._release_capability_lease(lease)
+        self.capability_assist.close()
+        self.observations.close()
         self.visual_reflex_manager.shutdown()
         self.visual_skill_manager.shutdown()
         self._stop_visual_world()
@@ -6699,11 +6645,8 @@ class AgentRequestHandler(socketserver.StreamRequestHandler):
         except OSError:
             pass
 
-    def handle(self):
+    def _process_request(self, raw):
         daemon = self.server.daemon
-        raw = self.rfile.readline(MAX_REQUEST_BYTES + 1)
-        if not raw:
-            return
         if len(raw) > MAX_REQUEST_BYTES:
             self._write_response({
                 "ok": False,
@@ -6716,7 +6659,7 @@ class AgentRequestHandler(socketserver.StreamRequestHandler):
                     "retryable": False,
                 },
             })
-            return
+            return False
         request_id = None
         try:
             request = json.loads(raw)
@@ -6762,6 +6705,17 @@ class AgentRequestHandler(socketserver.StreamRequestHandler):
                 "traceback": traceback.format_exc(limit=4) if daemon.debug else None,
             }
         self._write_response(response)
+        return True
+
+    def handle(self):
+        # Keep one local connection open for a model's complete task. This
+        # removes process-start and TCP setup costs from every repeated RPC.
+        while True:
+            raw = self.rfile.readline(MAX_REQUEST_BYTES + 1)
+            if not raw:
+                return
+            if not self._process_request(raw):
+                return
 
 
 class AgentTCPServer(socketserver.ThreadingTCPServer):

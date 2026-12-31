@@ -217,7 +217,10 @@ class VisualSkillManager:
         temporary = self.runtime_path.with_suffix(".tmp")
         payload = {
             "schemaVersion": 1,
-            "skills": copy.deepcopy(list(self.skills.values())),
+            "skills": copy.deepcopy([
+                item for item in self.skills.values()
+                if not item.get("ephemeral", False)
+            ]),
         }
         temporary.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2),
@@ -316,6 +319,12 @@ class VisualSkillManager:
         require_confirmation = definition.get("require_confirmation", True)
         if not isinstance(require_confirmation, bool):
             raise ValueError("require_confirmation must be boolean")
+        origin = definition.get("origin", "ai")
+        if origin not in ("ai", "auto"):
+            raise ValueError("skill.origin must be ai or auto")
+        ephemeral = definition.get("ephemeral", False)
+        if not isinstance(ephemeral, bool):
+            raise ValueError("skill.ephemeral must be boolean")
         normalized_steps = [self._validate_step(step) for step in steps]
         input_indexes = [
             index for index, step in enumerate(normalized_steps)
@@ -330,13 +339,17 @@ class VisualSkillManager:
                 raise ValueError(
                     "state-changing visual skill requires visual_assert after its last input"
                 )
-        return {
+        normalized = {
             "name": name,
             "description": description,
             "steps": normalized_steps,
             "step_count": len(normalized_steps),
             "require_confirmation": require_confirmation,
         }
+        if origin != "ai" or ephemeral:
+            normalized["origin"] = origin
+            normalized["ephemeral"] = ephemeral
+        return normalized
 
     def define(self, definition):
         normalized = self._validate_definition(definition)
@@ -375,6 +388,8 @@ class VisualSkillManager:
                     "step_count": item["step_count"],
                     "revision": item["revision"],
                     "updated_ms": item["updated_ms"],
+                    "origin": item.get("origin", "ai"),
+                    "ephemeral": bool(item.get("ephemeral", False)),
                 }
                 for item in self.skills.values()
             ]

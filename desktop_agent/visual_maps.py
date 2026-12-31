@@ -59,10 +59,19 @@ class VisualMapStore:
         )
         os.replace(str(temporary), str(self.path))
 
-    def save(self, name, world, description=""):
+    def save(
+        self, name, world, description="", origin="ai", automatic=False,
+        include_stale=True,
+    ):
         name = _name(name)
         if not isinstance(description, str) or len(description) > 512:
             raise ValueError("map description must be at most 512 characters")
+        if origin not in ("ai", "auto"):
+            raise ValueError("map origin must be ai or auto")
+        if not isinstance(automatic, bool):
+            raise ValueError("map automatic flag must be boolean")
+        if not isinstance(include_stale, bool):
+            raise ValueError("map include_stale flag must be boolean")
         with world.lock:
             if world.current_scene is None:
                 raise ValueError("visual world has not captured a scene yet")
@@ -70,6 +79,8 @@ class VisualMapStore:
             for region in world.current_scene.get("regions") or []:
                 annotation_public = region.get("annotation") or {}
                 if not annotation_public:
+                    continue
+                if not include_stale and annotation_public.get("stale"):
                     continue
                 region_id = region.get("id")
                 annotation = world.annotations.get(region_id) or {}
@@ -103,6 +114,8 @@ class VisualMapStore:
                     "anchor_count": len(anchors),
                     "anchors": anchors,
                     "contains_pixels": False,
+                    "origin": origin,
+                    "automatic": automatic,
                 }
                 self.maps[name] = record
                 self._persist()
@@ -126,6 +139,8 @@ class VisualMapStore:
                     "updated_ms": item.get("updated_ms"),
                     "anchor_count": item.get("anchor_count", len(item.get("anchors") or [])),
                     "contains_pixels": bool(item.get("contains_pixels")),
+                    "origin": item.get("origin", "ai"),
+                    "automatic": bool(item.get("automatic", False)),
                 }
                 for item in self.maps.values()
             ]

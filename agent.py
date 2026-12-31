@@ -22,7 +22,7 @@ PID_FILE = RUNTIME_DIR / "daemon.pid"
 PYTHON = Path(r"F:\python38\python.exe")
 PYTHONW = Path(r"F:\python38\pythonw.exe")
 DEFAULT_PORT = 17832
-VERSION = "0.9.0"
+VERSION = "1.0.0"
 
 
 class ClientInputError(ValueError):
@@ -257,6 +257,7 @@ def main():
         print("methods: ping, status, snapshot, ui_tree, action, wait, configure_draft_monitor,")
         print("         draft_status, acknowledge_draft, wait_draft, policy_status,")
         print("         window_status, prepare_window, focus_window,")
+        print("         initialize_session, restore_session,")
         print("         configure_workspace_follower, workspace_follower_status,")
         print("         watch_start, watch_reference,")
         print("         watch_verify, watch_status, watch_stop, wait_watch, events, list_windows,")

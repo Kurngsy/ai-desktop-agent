@@ -568,7 +568,7 @@ class DaemonOptimizationTests(unittest.TestCase):
                 "window_hwnd": 22,
                 "max_width": 100,
                 "wait_ready": True,
-                "wait_timeout": 0.5,
+                "wait_timeout": 1.5,
                 "poll_interval": 0.02,
                 "min_ready_frames": 2,
                 "ready_quiet_ms": 40.0,

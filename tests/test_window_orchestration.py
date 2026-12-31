@@ -563,6 +563,34 @@ class WindowOrchestrationTests(unittest.TestCase):
         self.assertEqual(result["layout_decision"], "fullscreen_respected")
         arrange.assert_not_called()
 
+    def test_execution_stage_uses_fast_path_when_target_and_partition_are_already_valid(self):
+        agent = window(11, "ChatGPT", [0, 0, 1280, 1380], pid=10)
+        target = window(22, "Browser", [1280, 0, 2560, 1380], pid=20)
+
+        def find(title_contains=None, window_hwnd=None, **_kwargs):
+            return dict(agent) if window_hwnd == 11 or title_contains == "ChatGPT" else dict(target)
+
+        self.daemon.configure_stage({"agent_hwnd": 11, "target_hwnd": 22})
+        self.daemon._stage_target_attempted = True
+        with mock.patch.object(self.daemon, "find_window_info", side_effect=find), \
+                mock.patch.object(
+                    self.daemon,
+                    "_foreground_classification",
+                    return_value={"role": "target", "hwnd": 22, "rect": list(target["rect"])},
+                ), \
+                mock.patch.object(
+                    agent_daemon.BASE, "describe_window",
+                    side_effect=lambda hwnd: dict(agent if int(hwnd) == 11 else target),
+                ), \
+                mock.patch.object(self.daemon, "_place_agent") as place, \
+                mock.patch.object(agent_daemon, "force_foreground") as foreground:
+            result = self.daemon.execution_stage({})
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["fast_path"])
+        self.assertEqual(result["layout_decision"], "already_valid_foreground_fast_path")
+        place.assert_not_called()
+        foreground.assert_not_called()
+
     def test_execution_stage_repairs_invalid_layout_after_external_move(self):
         state = {"rect": [780, 200, 1780, 1000]}
         config = {
