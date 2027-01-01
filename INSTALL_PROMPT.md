@@ -1,11 +1,13 @@
 # 一键安装提示
 
-复制下面整段内容给 Codex 或其他能够执行本机命令的 AI 助手。该提示只安装独立的 AI Desktop Agent，不安装 Prism 界面。
+**推荐普通用户使用 [Codex Prism Slim 的完整安装提示](https://github.com/Kurngsy/codex-prism-slim/blob/main/INSTALL_PROMPT.md)。** Desktop Agent 是核心能力，Prism Slim 是推荐的轻量进程宿主、配置层、控制面板和访问开关。
+
+下面这段仅用于高级的底层 daemon 单独部署，不安装 Prism 控制环境。
 
 ```text
 请在本机安装 AI Desktop Agent。这是一次已获用户授权的安装任务，按以下要求直接执行并验证：
 
-1. 先检查环境。只支持 Windows 10/11 x64 和 Python 3.8 x64。执行命令确认 Windows 架构和 Python 版本；如果缺少运行环境或版本不符，停止安装并明确报告缺少什么，不要擅自降级或替换系统运行时。
+1. 先检查环境。只支持 Windows 10/11 x64、Python 3.8 x64 和 OpenCV（cv2）。执行 python --version 和 python -B -c "import cv2; print(cv2.__version__)" 确认；如果缺少运行环境、cv2 无法导入或版本不符，停止安装并明确报告缺少什么，不要擅自降级或替换系统运行时。缺少 cv2 时提示用户为 Python 3.8 安装兼容的 opencv-python-headless。
 
 2. 选择安装父目录。如果当前工作区已经包含 ai-desktop-agent，就使用现有目录；否则安装到 %USERPROFILE%\codex-tools\ai-desktop-agent。
 

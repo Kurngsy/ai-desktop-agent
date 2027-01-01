@@ -2,19 +2,26 @@
 
 面向 AI 调用的 Windows 桌面观察与控制服务。它把屏幕采集、UIA/OCR 增强观察、Win32 鼠标键盘、窗口编排、草稿干预、视觉记忆与结果验证集中到一个当前用户常驻进程中，通过本机认证 RPC 或原生 stdio MCP 使用。
 
+**Desktop Agent 是核心能力。** 推荐通过 [Codex Prism Slim](https://github.com/Kurngsy/codex-prism-slim) 为它提供轻量进程宿主、Python/目录配置、启停托管、MCP 注册、窗口跟随、草稿监控和人类可见的访问开关；Agent 自身保持独立服务，也可由高级用户直接通过 CLI、RPC 或 MCP 使用。
+
+第一次接触本项目请先读 [人类上手指南](GETTING_STARTED.zh-CN.md)；它解释 Desktop Agent 能做什么、普通用户应该如何配合 Prism 安装，以及哪些操作风险较高。
+
 ## 它能帮你做什么
 
 普通聊天模型通常只能给出操作建议，无法确认一个 Windows 软件里的按钮是否点中、滑块是否移动、弹窗文字是什么，或者导出文件是否真的生成。AI Desktop Agent 为 Codex 这类 AI 客户端补上这条“观察 → 操作 → 验证”的链路。
 
+特别地，当 Codex 作为 agent、文字型模型或 API（例如 DeepSeek）负责推理时，Desktop Agent 为文字模型补上连续读屏、操作和结果验证能力。
+
 典型任务包括：
 
-- 在桌面软件中打开菜单、点击按钮、填写表单或输入中英文内容；
+- 在桌面软件中打开菜单、点击按钮、填写重复表单、选择选项、处理弹窗或输入中英文内容；
 - 读取窗口、截图、Windows 本地 OCR 和 UIA 语义，判断当前界面状态；
-- 调整需要反复看效果的自绘滑块、旋钮或画布控件；
-- 对窗口进行左/右半屏编排，并在用户切换到其他窗口时让出空间；
+- 完成需要边操作边观察的视觉主导任务，包括动态视频、短暂转场、自绘滑块、旋钮或画布控件；
+- 在多个窗口间切换、拖拽内容，自动整理 Codex 窗口并在其他应用进入前台时让出空间；
+- 在 AI 执行长任务时，让用户通过未发送的草稿箱内容实时补充、纠正或暂停任务；
 - 在动作后读取新画面、文件、标题或计数，明确报告成功、未验证或失败。
 
-它是本机后台服务，不是远程桌面工具，也不会自行调用云端模型。独立使用时可以通过命令行 RPC；配合精简版 Codex Prism 使用时，由 Prism 工具栏开关决定是否向 Codex 暴露桌面工具。
+它是本机后台服务，不是远程桌面工具，也不会自行调用云端模型。推荐的普通用户流程是 Codex Prism Slim 与 Desktop Agent 并排安装，由 Prism 工具栏开关决定是否向 Codex 暴露桌面工具；命令行 RPC 和独立 MCP 属于底层或开发路径。
 
 - 给执行任务的模型：先读 [AI_USAGE.md](AI_USAGE.md)。它是本仓库的操作契约，包含参数、优先级、错误处理和验证要求。
 - 给集成与维护者：本文件提供安装、架构、安全边界和测试入口。
@@ -22,7 +29,7 @@
 
 ## 一键安装提示
 
-复制 [INSTALL_PROMPT.md](INSTALL_PROMPT.md) 的完整内容给 Codex 或其他能够执行本机命令的 AI 助手，它会检查 Windows x64 + Python 3.8 环境、获取仓库、运行测试并启动 daemon。
+普通用户推荐使用 [Codex Prism Slim 的完整安装提示](https://github.com/Kurngsy/codex-prism-slim/blob/main/INSTALL_PROMPT.md)，它会同时安装 Desktop Agent 与它的 Prism 运行控制环境。只安装底层 daemon 的高级路径使用本仓库的 [INSTALL_PROMPT.md](INSTALL_PROMPT.md)。
 
 ## 能力
 
@@ -49,7 +56,7 @@
 
 ## 环境与启动
 
-当前发布唯一承诺的支持组合是 **Windows 10/11 x64 + Python 3.8 x64**。`desktop_agent/libs` 包含 Python 3.8 Windows 依赖；其他 Python 版本只有在已安装兼容的 NumPy、Pillow 等依赖时才可能运行，但不在支持范围内。
+当前发布唯一承诺的支持组合是 **Windows 10/11 x64 + Python 3.8 x64 + OpenCV（`cv2`）**。`desktop_agent/libs` 包含 Python 3.8 使用的 NumPy、Pillow、comtypes、bettercam 等 Windows 依赖，但公开源码仓库当前没有在 `desktop_agent/libs` 中附带 OpenCV；BetterCam 以 RGB 模式真实抓屏时会导入 `cv2`。请为 Python 3.8 安装兼容的 `opencv-python-headless`，或使用已经包含 OpenCV 的发行包。其他 Python 版本不在支持范围内。
 
 从仓库根目录执行：
 
@@ -80,7 +87,7 @@ python -B agent_safe.py prepare_window @C:\path\params.json
 
 ## Codex Prism 集成
 
-Desktop Agent 是独立服务。精简版 Codex Prism（[Kurngsy/codex-prism-slim](https://github.com/Kurngsy/codex-prism-slim)）负责用户开关、持久化状态、MCP 注册、指令区块、窗口跟随和草稿监控的启停；依赖方向只有 `Codex Prism → Desktop Agent`。两个仓库并排克隆或解压到同一父目录后，Prism 会自动发现 `ai-desktop-agent`。
+Desktop Agent 是核心独立服务，Codex Prism Slim（[Kurngsy/codex-prism-slim](https://github.com/Kurngsy/codex-prism-slim)）是推荐的轻量进程宿主和人类控制面。Prism 负责发现 Agent、选择解释器、启动与停止、MCP 注册、用户开关、受管指令、窗口跟随和草稿监控；依赖方向只有 `Codex Prism → Desktop Agent`。两个仓库并排克隆或解压到同一父目录后，Prism 会自动发现 `ai-desktop-agent`。
 
 Prism 通过 [integration/codex-prism.json](integration/codex-prism.json) 读取版本范围、Python 命令、端口、窗口标题、跟随参数和手册路径。可以用 `CODEX_PRISM_DESKTOP_AGENT_ROOT` 指定 Desktop Agent 目录，用 `DESKTOP_AGENT_PYTHON` 指定解释器。
 
