@@ -1,6 +1,9 @@
 """Deterministic window geometry and workspace policy helpers."""
 
 
+MIN_HIDDEN_LEFT_COVERAGE = 0.80
+
+
 def rect_is_valid(rect):
     if not rect or len(rect) != 4:
         return False
@@ -412,13 +415,48 @@ def select_follow_workspace_mode(
         edge_tolerance=edge_tolerance,
         min_agent_width=min_agent_width,
     )
+    agent_index = None
+    agent_rect = None
+    if excluded is not None:
+        for index, info in enumerate(windows or []):
+            try:
+                if int(info.get("hwnd", 0) or 0) == excluded:
+                    agent_index = index
+                    agent_rect = [int(v) for v in (info.get("rect") or [])]
+                    break
+            except (TypeError, ValueError):
+                continue
+    # A left-anchored window above the agent always blocks the left half.
+    above_agent = (
+        list(windows or [])
+        if agent_index is None
+        else list(windows or [])[:agent_index]
+    )
     left_selected = select_left_workspace_window(
-        windows,
+        above_agent,
         work_area,
         agent_hwnd=agent_hwnd,
         edge_tolerance=edge_tolerance,
         min_agent_width=min_agent_width,
     )
+    # A left window underneath the agent stops blocking only when the agent
+    # itself already covers the complement needed by the right-side target.
+    if left_selected is None and agent_index is not None:
+        ignore_hidden_left = False
+        if right_selected is not None and agent_rect and rect_is_valid(agent_rect):
+            planned = [int(v) for v in right_selected["agent_complement_rect"]]
+            coverage = float(
+                rect_area(rect_intersection(agent_rect, planned))
+            ) / float(max(1, rect_area(planned)))
+            ignore_hidden_left = coverage >= MIN_HIDDEN_LEFT_COVERAGE
+        if not ignore_hidden_left:
+            left_selected = select_left_workspace_window(
+                windows,
+                work_area,
+                agent_hwnd=agent_hwnd,
+                edge_tolerance=edge_tolerance,
+                min_agent_width=min_agent_width,
+            )
     if right_selected is not None and left_selected is not None:
         occupied = [right_selected["window"], left_selected["window"]]
         active = next(

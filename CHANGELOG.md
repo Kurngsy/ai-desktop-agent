@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.3 - 2027-01-01
+
+- Workspace-follower occupancy now respects visible Z-order. A left-side window underneath ChatGPT no longer counts as occupying the left half when ChatGPT already covers the complement required by the right-side target, so deliberately placing ChatGPT on the left is preserved and does not trigger `yield` or minimization when the right app is clicked. Windows above ChatGPT still count as real blockers; true `yield` only releases topmost and never moves or minimizes ChatGPT. Repeated-yield status now refreshes the observed agent rectangle and foreground handle.
+
 ## 1.0.2 - 2027-01-01
 
 - Fixed the workspace follower when another application snaps to the left half. It now places ChatGPT in the right complement when only a left-half target is present, and removes `HWND_TOPMOST` when both halves are occupied by external windows.

@@ -150,6 +150,12 @@ class WorkspaceFollower:
             }
             return
         if self.current_mode == "yield" and self.current_signature == signature:
+            if isinstance(self.last_result, dict):
+                steady = dict(self.last_result)
+                steady["revision"] = self.revision
+                steady["agent_rect_after"] = list(agent.get("rect") or [])
+                steady["foreground_hwnd"] = int(foreground_hwnd or 0)
+                self.last_result = steady
             return
         agent_hwnd = int(agent["hwnd"])
         released = bool(self.daemon._release_window_topmost(agent_hwnd))
@@ -240,6 +246,7 @@ class WorkspaceFollower:
                 "occupied_windows": [],
             }
         if selection.get("mode") == "yield":
+            reason = selection.get("reason")
             occupied = tuple(
                 (
                     int(item.get("hwnd", 0) or 0),
@@ -248,7 +255,7 @@ class WorkspaceFollower:
                 for item in (selection.get("occupied_windows") or [])
             )
             self._commit_yield(
-                ("yield", selection.get("reason"), occupied),
+                ("yield", reason, occupied),
                 agent,
                 selection,
                 work_area,

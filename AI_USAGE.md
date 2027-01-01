@@ -1,4 +1,4 @@
-# AI Desktop Agent 1.0.2 操作手册
+# AI Desktop Agent 1.0.3 操作手册
 
 本文件是执行桌面任务的 AI 使用的操作契约，不注册为 Codex 用户 skill。目标是让模型用少量观察和动作可靠完成 Windows 界面任务，并区分“输入已派发”和“目标已实现”。
 
@@ -185,7 +185,7 @@ split 跟随规则：
 
 - 按 Z 序识别占满工作区高度的左贴边和右贴边应用；只读取它们的实际矩形，**绝不调整目标应用宽度**。
 - 只有一侧被外部应用占用时，代理占另一侧的完整补集：右侧应用 1350px 时 ChatGPT 为左侧 1210px；左侧应用 1280px 时 ChatGPT 为右侧 1280px。
-- 两侧同时被非代理窗口占用时进入 `mode:"yield"`：不覆盖任何一侧，清除代理的 `HWND_TOPMOST`，返回 `status:"yielded"`、`reason:"both_halves_occupied"` 和 `occupied_windows`。占用解除后恢复 split。
+- 占用判断遵循真实可见 Z 序：位于 ChatGPT 上方且覆盖左侧的外部窗口算作占用；被 ChatGPT 自己覆盖的底层左窗不算占用。若 ChatGPT 已覆盖右侧目标所需的左侧补集，保持或吸附到该补集，不因点击右侧应用而让位。只有上层外部窗口实际占据两侧时才进入 `mode:"yield"`：清除 `HWND_TOPMOST` 并返回 `status:"yielded"`、`reason:"both_halves_occupied"` 和 `occupied_windows`，不移动或最小化 ChatGPT；占用解除后恢复 split/fullscreen 跟随。
 - 候选和矩形稳定 `stable_polls` 次后才提交新布局；目标换边、换人或自身宽度变化都会触发重新计算，并同步更新 `preferred_layout`。
 - 每次应用都验证完整分区；代理自身最小宽度导致无法铺满时报告 `geometry_failed`，不会假报成功。
 

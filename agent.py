@@ -22,7 +22,7 @@ PID_FILE = RUNTIME_DIR / "daemon.pid"
 PYTHON = Path(os.environ.get("DESKTOP_AGENT_PYTHON") or sys.executable)
 PYTHONW = Path(os.environ.get("DESKTOP_AGENT_PYTHONW") or PYTHON.with_name("pythonw.exe"))
 DEFAULT_PORT = 17832
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 
 
 class ClientInputError(ValueError):

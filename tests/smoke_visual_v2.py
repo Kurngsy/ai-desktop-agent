@@ -85,7 +85,7 @@ def main():
                 if token_path.exists() and token_path.read_text(encoding="utf-8").strip() else None
             )
             client = Client(port, token)
-            wait_until(lambda: client.call("ping").get("version") == "1.0.2")
+            wait_until(lambda: client.call("ping").get("version") == "1.0.3")
 
             started = client.call("visual_start", {
                 "region": [0, 0, 480, 320],
@@ -132,7 +132,7 @@ def main():
             assert stopped["visual_world"]["running"] is False
             summary = {
                 "ok": True,
-                "version": "1.0.2",
+                "version": "1.0.3",
                 "world_id": world_id,
                 "scene_rev": final_status["scene_rev"],
                 "baseline_rev": difference["baseline_rev"],

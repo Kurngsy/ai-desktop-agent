@@ -210,6 +210,72 @@ class WindowPolicyGeometryTests(unittest.TestCase):
             selected["agent_complement_rect"], [1280, 0, 2560, 1380]
         )
 
+    def test_follow_mode_ignores_left_window_hidden_under_valid_agent_complement(self):
+        windows = [
+            {"hwnd": 20, "title": "Right App", "rect": [1210, 0, 2560, 1380]},
+            {"hwnd": 10, "title": "Agent", "rect": [0, 0, 1210, 1380]},
+            {"hwnd": 30, "title": "Settings", "rect": [-8, 0, 1288, 1388]},
+        ]
+        selected = window_policy.select_follow_workspace_mode(
+            windows,
+            self.work,
+            foreground_hwnd=20,
+            agent_hwnd=10,
+        )
+        self.assertEqual(selected["mode"], "split")
+        self.assertEqual(selected["window"]["hwnd"], 20)
+        self.assertEqual(
+            selected["agent_complement_rect"], [0, 0, 1210, 1380]
+        )
+
+    def test_follow_mode_counts_left_window_above_the_agent_as_occupied(self):
+        windows = [
+            {"hwnd": 30, "title": "Settings", "rect": [0, 0, 1278, 1380]},
+            {"hwnd": 20, "title": "Right App", "rect": [1210, 0, 2560, 1380]},
+            {"hwnd": 10, "title": "Agent", "rect": [0, 0, 1210, 1380]},
+        ]
+        selected = window_policy.select_follow_workspace_mode(
+            windows,
+            self.work,
+            foreground_hwnd=30,
+            agent_hwnd=10,
+        )
+        self.assertEqual(selected["mode"], "yield")
+        self.assertEqual(selected["reason"], "both_halves_occupied")
+
+    def test_follow_mode_snaps_agent_covering_complement_above_hidden_left_window(self):
+        windows = [
+            {"hwnd": 20, "title": "Right App", "rect": [1210, 0, 2560, 1380]},
+            {"hwnd": 10, "title": "Agent", "rect": [0, 0, 1280, 1380]},
+            {"hwnd": 30, "title": "Settings", "rect": [0, 0, 1280, 1380]},
+        ]
+        selected = window_policy.select_follow_workspace_mode(
+            windows,
+            self.work,
+            foreground_hwnd=20,
+            agent_hwnd=10,
+        )
+        self.assertEqual(selected["mode"], "split")
+        self.assertEqual(selected["window"]["hwnd"], 20)
+        self.assertEqual(
+            selected["agent_complement_rect"], [0, 0, 1210, 1380]
+        )
+
+    def test_small_agent_does_not_hide_left_window_from_follow_selection(self):
+        windows = [
+            {"hwnd": 20, "title": "Right App", "rect": [1210, 0, 2560, 1380]},
+            {"hwnd": 10, "title": "Agent", "rect": [0, 630, 610, 1380]},
+            {"hwnd": 30, "title": "Left App", "rect": [0, 0, 1280, 1380]},
+        ]
+        selected = window_policy.select_follow_workspace_mode(
+            windows,
+            self.work,
+            foreground_hwnd=20,
+            agent_hwnd=10,
+        )
+        self.assertEqual(selected["mode"], "yield")
+        self.assertEqual(selected["reason"], "both_halves_occupied")
+
     def test_follow_mode_yields_when_two_external_windows_own_both_halves(self):
         windows = [
             {"hwnd": 30, "title": "Left App", "rect": [0, 0, 1280, 1380]},

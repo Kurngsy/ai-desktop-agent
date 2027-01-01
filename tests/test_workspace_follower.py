@@ -63,7 +63,7 @@ class WorkspaceFollowerTests(unittest.TestCase):
         with mock.patch.object(
             self.follower,
             "_resolve_agent",
-            return_value=dict(self.agent),
+            side_effect=lambda: dict(self.agent),
         ), mock.patch.object(
             self.daemon,
             "visible_window_infos",
@@ -320,7 +320,7 @@ class WorkspaceFollowerTests(unittest.TestCase):
         with mock.patch.object(
             self.follower,
             "_resolve_agent",
-            return_value=dict(self.agent),
+            side_effect=lambda: dict(self.agent),
         ), mock.patch.object(
             self.daemon,
             "visible_window_infos",
@@ -333,7 +333,9 @@ class WorkspaceFollowerTests(unittest.TestCase):
             agent_daemon.BASE, "describe_window", side_effect=describe
         ), mock.patch.object(
             self.daemon, "_release_window_topmost", return_value=True
-        ) as release_topmost, mock.patch(
+        ) as release_topmost, mock.patch.object(
+            self.daemon, "_minimize_session_blocker_window", return_value=True
+        ) as minimize_agent, mock.patch(
             "desktop_agent.workspace_follower.time.sleep"
         ):
             self.follower._poll_locked()
@@ -345,18 +347,191 @@ class WorkspaceFollowerTests(unittest.TestCase):
             self.assertEqual(
                 self.follower.last_result["status"], "yielded"
             )
+            self.agent["rect"] = [10, 630, 610, 1380]
             self.follower._poll_locked()
 
         self.assertEqual(self.follower.last_result["mode"], "yield")
         self.assertEqual(
+            self.follower.last_result["agent_rect_after"],
+            [10, 630, 610, 1380],
+        )
+        self.assertEqual(
             self.follower.last_result["reason"], "both_halves_occupied"
         )
         self.assertTrue(self.follower.last_result["topmost_released"])
+        self.assertNotIn(
+            "agent_minimized_by_follower", self.follower.last_result
+        )
         release_topmost.assert_called_once_with(11)
-        self.assertEqual(self.agent["rect"], [0, 630, 610, 1380])
+        minimize_agent.assert_not_called()
         self.assertEqual(self.follower.current_mode, "yield")
         self.assertIsNone(self.follower.current_target)
         self.assertFalse(self.daemon.stage_config["follow_right_half"])
+
+    def test_yield_never_minimizes_agent_in_both_halves_occupied_mode(self):
+        self.agent["rect"] = [0, 630, 610, 1380]
+        left_window = {
+            "hwnd": 33,
+            "title": "Left Editor",
+            "rect": [0, 0, 1280, 1380],
+        }
+        with mock.patch.object(
+            self.follower,
+            "_resolve_agent",
+            return_value=dict(self.agent),
+        ), mock.patch.object(
+            self.daemon,
+            "visible_window_infos",
+            side_effect=lambda: [
+                dict(self.agent), dict(self.target), dict(left_window)
+            ],
+        ), mock.patch.object(
+            self.daemon, "foreground_hwnd", return_value=11
+        ), mock.patch.object(
+            agent_daemon.BASE, "describe_window", return_value=dict(self.agent)
+        ), mock.patch.object(
+            self.daemon, "_release_window_topmost", return_value=True
+        ), mock.patch.object(
+            self.daemon, "_minimize_session_blocker_window", return_value=True
+        ) as minimize_agent, mock.patch(
+            "desktop_agent.workspace_follower.time.sleep"
+        ):
+            self.follower._poll_locked()
+            self.follower._poll_locked()
+        self.assertEqual(self.follower.last_result["mode"], "yield")
+        minimize_agent.assert_not_called()
+
+    def test_split_recovers_after_yield_without_manipulating_agent(self):
+        self.agent["rect"] = [0, 630, 610, 1380]
+        left_window = {
+            "hwnd": 33,
+            "title": "Left Editor",
+            "rect": [0, 0, 1280, 1380],
+        }
+        windows = [dict(self.agent), dict(self.target), dict(left_window)]
+        state = {"foreground": 22}
+        placed = []
+
+        def place_agent(*args, **kwargs):
+            placed.append(args[0])
+            self.agent["rect"] = [0, 0, 1210, 1380]
+            return True, [0, 0, 1210, 1380], {"adaptive": True}
+
+        def describe(hwnd):
+            if int(hwnd) == 11:
+                return dict(self.agent)
+            return dict(self.target)
+
+        with mock.patch.object(
+            self.follower,
+            "_resolve_agent",
+            return_value=dict(self.agent),
+        ), mock.patch.object(
+            self.daemon, "visible_window_infos", side_effect=lambda: list(windows)
+        ), mock.patch.object(
+            self.daemon, "foreground_hwnd", side_effect=lambda: state["foreground"]
+        ), mock.patch.object(
+            self.daemon, "describe_window", side_effect=describe
+        ), mock.patch.object(
+            self.daemon, "_release_window_topmost", return_value=True
+        ), mock.patch.object(
+            self.daemon, "_minimize_session_blocker_window", return_value=True
+        ) as minimize_agent, mock.patch.object(
+            self.daemon, "_place_agent", side_effect=place_agent
+        ), mock.patch("desktop_agent.workspace_follower.time.sleep"):
+            self.follower._poll_locked()
+            self.follower._poll_locked()
+            self.assertEqual(self.follower.current_mode, "yield")
+            windows.pop()
+            self.follower._poll_locked()
+            self.assertEqual(
+                self.follower.last_result["status"], "candidate_stabilizing"
+            )
+            self.follower._poll_locked()
+
+        self.assertEqual(self.follower.last_result["status"], "applied")
+        self.assertEqual(self.follower.current_mode, "split")
+        minimize_agent.assert_not_called()
+        self.assertEqual(placed, [11])
+
+    def test_agent_left_complement_above_hidden_window_stays_steady(self):
+        self.agent["rect"] = [0, 0, 1210, 1380]
+        hidden_left = {
+            "hwnd": 33,
+            "title": "Settings",
+            "rect": [0, 0, 1278, 1380],
+        }
+        windows = [dict(self.target), dict(self.agent), hidden_left]
+        with mock.patch.object(
+            self.follower,
+            "_resolve_agent",
+            side_effect=lambda: dict(self.agent),
+        ), mock.patch.object(
+            self.daemon, "visible_window_infos", side_effect=lambda: list(windows)
+        ), mock.patch.object(
+            self.daemon, "foreground_hwnd", return_value=22
+        ), mock.patch.object(
+            self.daemon, "describe_window", side_effect=lambda hwnd: (
+                dict(self.agent) if int(hwnd) == 11 else dict(self.target)
+            )
+        ), mock.patch.object(
+            self.daemon, "_place_agent"
+        ) as place_agent, mock.patch.object(
+            self.daemon, "_minimize_session_blocker_window"
+        ) as minimize_agent:
+            self.follower._poll_locked()
+            self.assertEqual(
+                self.follower.last_result["status"], "candidate_stabilizing"
+            )
+            self.follower._poll_locked()
+            self.follower._poll_locked()
+        self.assertEqual(self.follower.current_mode, "split")
+        self.assertEqual(self.follower.current_target, 22)
+        self.assertEqual(self.follower.last_result["status"], "steady")
+        place_agent.assert_not_called()
+        minimize_agent.assert_not_called()
+
+    def test_overwide_agent_snaps_to_complement_above_hidden_left_window(self):
+        self.agent["rect"] = [0, 0, 1280, 1380]
+        hidden_left = {
+            "hwnd": 33,
+            "title": "Settings",
+            "rect": [0, 0, 1280, 1380],
+        }
+        windows = [dict(self.target), dict(self.agent), hidden_left]
+
+        def place_agent(*args, **kwargs):
+            self.agent["rect"] = [0, 0, 1210, 1380]
+            return True, list(self.agent["rect"]), {"adaptive": True}
+
+        with mock.patch.object(
+            self.follower,
+            "_resolve_agent",
+            side_effect=lambda: dict(self.agent),
+        ), mock.patch.object(
+            self.daemon,
+            "visible_window_infos",
+            side_effect=lambda: [
+                dict(self.target), dict(self.agent), dict(hidden_left)
+            ],
+        ), mock.patch.object(
+            self.daemon, "foreground_hwnd", return_value=22
+        ), mock.patch.object(
+            self.daemon, "describe_window", side_effect=lambda hwnd: (
+                dict(self.agent) if int(hwnd) == 11 else dict(self.target)
+            )
+        ), mock.patch.object(
+            self.daemon, "_place_agent", side_effect=place_agent
+        ) as place, mock.patch(
+            "desktop_agent.workspace_follower.time.sleep"
+        ):
+            self.follower._poll_locked()
+            self.follower._poll_locked()
+
+        self.assertEqual(self.follower.last_result["status"], "applied")
+        self.assertEqual(self.agent["rect"], [0, 0, 1210, 1380])
+        self.assertEqual(self.follower.current_target, 22)
+        place.assert_called_once()
 
     def test_fullscreen_target_closing_releases_topmost_as_a_yield(self):
         self.follower.current_mode = "fullscreen"
