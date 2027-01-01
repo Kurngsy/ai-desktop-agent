@@ -20,16 +20,16 @@ right-side application and the low-overhead automatic world follows it. The
 demo still uses an explicit world so timing and its captured history are
 deterministic.
 
-From `F:\cc\ai-desktop-agent`:
+From the repository root:
 
 ```powershell
-F:\python38\python.exe -B demo\visual_skills_demo.py
+python -B demo\visual_skills_demo.py
 ```
 
 To keep the JSON report and final screenshot:
 
 ```powershell
-F:\python38\python.exe -B demo\visual_skills_demo.py --artifact-dir F:\cc\ai-desktop-agent\demo-output
+python -B demo\visual_skills_demo.py --artifact-dir .\demo-output
 ```
 
 The report includes receipt hashes, map metadata, temporal-memory counts and

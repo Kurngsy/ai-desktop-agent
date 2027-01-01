@@ -16,7 +16,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$Python = 'F:\python38\python.exe'
+$Python = if ($env:DESKTOP_AGENT_PYTHON) {
+    $env:DESKTOP_AGENT_PYTHON
+} else {
+    (Get-Command python -ErrorAction Stop).Source
+}
 $AgentPy = Join-Path $PSScriptRoot 'agent.py'
 
 $sourceCount = 0

@@ -40,7 +40,7 @@
 - Produces: `VisualSceneTracker.update(frame, ...)` returning a versioned scene and stable candidate IDs.
 
 - [ ] Write failing tests for colour/brightness/edge metrics, changed boxes, stability accumulation, a small clock-like change not resetting the whole scene indefinitely, and candidate-ID reuse only after overlap/similarity.
-- [ ] Run `F:\python38\python.exe -B -m unittest tests.test_visual_world -v`; confirm missing symbols/assertion failures are for the intended reasons.
+- [ ] Run `python -B -m unittest tests.test_visual_world -v`; confirm missing symbols/assertion failures are for the intended reasons.
 - [ ] Implement pure NumPy/Pillow measurement, coarse block proposals, bounded regions and IoU/appearance tracking.
 - [ ] Re-run the focused tests and the full suite; both must pass.
 - [ ] Commit the analysis and tests.
@@ -103,6 +103,6 @@
 
 ## Final checks
 
-- Full command: `F:\python38\python.exe -B -m unittest discover -s tests -p 'test_*.py' -v`.
+- Full command: `python -B -m unittest discover -s tests -p 'test_*.py' -v`.
 - Live smoke script exits zero on an unused port.
 - Review the branch against the spec, fix only correctness gaps with RED→GREEN tests, then leave the existing daemon untouched.

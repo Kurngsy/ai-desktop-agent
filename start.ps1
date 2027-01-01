@@ -1,4 +1,9 @@
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
-& 'F:\python38\python.exe' -B agent.py start
+$Python = if ($env:DESKTOP_AGENT_PYTHON) {
+    $env:DESKTOP_AGENT_PYTHON
+} else {
+    (Get-Command python -ErrorAction Stop).Source
+}
+& $Python -B agent.py start
 
