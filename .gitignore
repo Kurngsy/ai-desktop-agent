@@ -4,6 +4,7 @@
 # Python bytecode and test/tool caches
 __pycache__/
 *.py[cod]
+!desktop_agent/libs/**/*.pyd
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
