@@ -20,7 +20,7 @@
 
 ## 1. 启动与调用
 
-以下命令从 Desktop Agent 检出目录的根目录执行。当前发布唯一承诺的支持组合是 Windows x64 + Python 3.8 x64；`desktop_agent/libs` 在 Python 3.8 下自动加入加载路径。如果 `python` 不在 PATH，可设置 `DESKTOP_AGENT_PYTHON`（以及可选的 `DESKTOP_AGENT_PYTHONW`）。
+以下命令从 Desktop Agent 检出目录的根目录执行。当前发布唯一承诺的支持组合是 Windows x64 + Python 3.8 x64 + OpenCV（`cv2`）。`desktop_agent/libs` 在 Python 3.8 下自动加入加载路径，但公开源码仓库当前没有在 libs 中附带 OpenCV；BetterCam 以 RGB 模式真实抓屏前需为 Python 3.8 安装兼容的 `opencv-python-headless`，或使用已经包含它的发行包。如果 `python` 不在 PATH，可设置 `DESKTOP_AGENT_PYTHON`（以及可选的 `DESKTOP_AGENT_PYTHONW`）。
 
 ```powershell
 python -B agent.py status
@@ -74,11 +74,11 @@ snapshot wait_ready   # 转场后的最终画面
 
 ## 3.1 默认 Visual Autopilot
 
-0.9.0 起低开销视觉自动服务默认允许启用，但**不会仅因 daemon 启动就开始抓屏**。只有 `workspace_follower` 已显式配置并稳定选中半屏窗口，或当前 `snapshot`/动作请求明确指定了目标窗口，daemon 才会绑定视觉世界。默认 `interval_s:0.5`、`idle_interval_s:2.0`、`analysis_width:256`、`history:120`。目标切换时自动重绑；进入全屏小窗覆盖模式或跟随器让位时自动暂停；手工调用 `visual_start` 后由手工世界接管，Autopilot 不会覆盖。`status.visual_autopilot` 会同时给出 `enabled`、`owner`、`bound_target_hwnd` 和 `world_running`，不会把“允许启用”误报成“正在抓屏”。
+0.9.0 起低开销视觉自动服务默认允许启用，但**不会仅因 daemon 启动就开始抓屏**。只有 `workspace_follower` 已显式配置并稳定选中半屏窗口，或当前 `snapshot`/动作请求明确指定了目标窗口，daemon 才会绑定视觉世界。默认 `interval_s:0.5`、`idle_interval_s:2.0`、`analysis_width:256`、`history:120`。输入动作完成后自动触发 `burst_duration_ms:1500` 的短时高频采样，期间间隔降至 `burst_interval_s:0.10`，用于观察笔触结束、短暂加载和提交转场；burst 结束后恢复普通空闲退避。目标切换时自动重绑；进入全屏小窗覆盖模式或跟随器让位时自动暂停；手工调用 `visual_start` 后由手工世界接管，Autopilot 不会覆盖。`status.visual_autopilot` 会同时给出 `enabled`、`owner`、`bound_target_hwnd` 和 `world_running`，不会把“允许启用”误报成“正在抓屏”。
 
 常规 AI 无需显式调用任何 `visual_*`：
 
-- `snapshot.visual_context` 自动包含 scene revision、年龄、是否 stale、稳定性、运动分数、变化数、标注数、历史帧数，以及最多 4 个焦点区域（ID、归一化框、AI 标注、原因和优先级）。
+- `snapshot.visual_context` 自动包含 scene revision、年龄、是否 stale、稳定性、运动分数、变化数、标注数、历史帧数，以及最多 4 个焦点区域（ID、归一化框、AI 标注、原因和优先级）。焦点区域还提供 `samples`、`change_count_recent`、`change_rate_hz`、`observed_ms` 和 `confidence`；排序使用最近 5 秒的变化频次、运动、边缘密度、稳定性和 AI 标注，而不是只看单帧变化。
 - `status.visual_context` 提供同样摘要；`status.visual_autopilot` 提供开关、当前 owner、绑定目标和运行状态。
 - 只有需要裁剪图、精确差异、时间拼图、地图或异步条件时才继续调用对应视觉 RPC。
 
@@ -250,11 +250,15 @@ UIA 是增强层；返回 `ui_automation_unavailable` 或空树时继续用 `sna
 {"op":"type","window_hwnd":12345,"text":"动物世界","use_clipboard":true}
 ```
 
-`move/click` 返回 `motion_telemetry`：起终点、路径最大偏差、最终偏差、外部指针干扰和窗口前后状态。点击最终偏离超过约 8px 或窗口变化时会被抑制；滚动期间指针异常移动会返回污染结果。
+`move/click` 返回 `motion_telemetry`：起终点、路径最大偏差、最终偏差、外部指针干扰、已执行步数和窗口前后状态。移动途中检测到用户接管时立即停止剩余步进并跳过 settle 等待，返回 `pointer_takeover`，不再把指针抢回计划轨迹。点击前发生接管会抑制点击；拖拽准备阶段接管会取消按下，中途接管会先释放鼠标按键再报错；滚动定位被接管时不发送滚轮，滚动中途接管则提前停止并返回 `pointer_moved_during_scroll`。滚动可能已部分生效，恢复前必须重新观察画面。
+
+发生任意外部干扰时，错误响应直接包含 `context_capture_skipped:true` 和 `resume_guidance`；即使之前启用了整屏上下文采集，也不再用同步全屏截图阻塞接管返回。
 
 `drag` 在按下鼠标后通过真实绝对鼠标移动事件发送路径点，而不是只修改光标位置，因此短拖拽也能在画布或自绘控件中留下连续笔触；录制块直接回放拖拽时同样发送真实移动事件。
 
 自绘滑块、旋钮和画笔像素大小不能只靠“动作已派发”判断成功。原生 `desktop_act` 与 `desktop_sequence` 支持 `readback:{region,delay_ms,max_width,quality}`：动作完成后等待界面更新（默认 250ms），自动抓取该区域的本次高清图和独立元数据，并作为同一工具结果的图片返回。每轮只做一种调整，随后检查返回图中的轨道、旋钮和数值；不合适再拖动或按键微调。例如先用 `desktop_act(op:"click",... readback:{region:[x,y,w,h]})` 点轨道，再根据读回的旋钮位置决定拖动方向；连续按方向键时把多个 `key` 放进 `desktop_sequence`，只在最后附一个 `readback`。应用重启、切换铅笔/画笔或 Undo 后都要重新读回当前控件和实际笔触，不能沿用旧状态。
+
+如果按钮结果有明确的预期颜色，可在 `readback` 中加入 `expect_color:{rgb:[r,g,b],tolerance:35}`。该区域的平均 RGB 会按 64×64 采样计算欧氏距离，并返回 `verification.status` 为 `confirmed`、`failed` 或 `unverified`；这能把“颜色是否正确”从主观判断变成显式机械证据，而不声明预期时仍只报告画面是否变化。
 
 持续调整自绘控件时，可先调用 `desktop_observe(count:3, interval_ms:250, image_mode:"detail")` 启动后台监控，拿到 `series_id` 后执行一步调整，同时用 `desktop_observe(series_id:...)` 收集动作期间的新帧；根据这些帧决定下一步拖动、按键或停止，形成闭环。它不会派发输入，也不替代单次动作后的 `readback` 即时读回。
 
@@ -276,6 +280,10 @@ UIA 是增强层；返回 `ui_automation_unavailable` 或空树时继续用 `sna
 ```
 
 其他活动期默认每 1 秒轮询一次；ChatGPT 窗口位于前台时使用 `foreground_interval`，默认每 0.5 秒检查一次。即使 daemon 空闲，目标窗口被移到前台也会进入活动周期；切到其他窗口后恢复空闲。完全空闲时 `idle_interval:null` 不执行 UIA 采样，只每 0.25 秒低成本检查前台窗口句柄，并在新的 RPC 活动、`wait_draft` 调用方或未确认草稿出现时立即唤醒。需要兼容旧配置时仍可把 `idle_interval` 设为不小于两个活动周期中较大值的秒数。`draft_monitor.foreground_interval` 与 `draft_monitor.foreground_active` 分别报告前台周期和当前前台状态。非密码可见编辑框的每次变化都会递增 `revision` 并发布 `priority:1000` 草稿事件；移动、拖拽、滚动、逐字输入、sleep、等待和 batch 步骤都会中断。快速输入或输入法组合可能产生短暂片段；AI 应在文字仍明显变化时重新观察，避免把未完成的组合片段当成最终指令。
+
+确认发生人为指针接管（`pointer_takeover` 或 `pointer_moved_during_scroll`）后，草稿监控还会进入 30 秒的积极检查窗口。它与“目标窗口位于前台”是逻辑或关系：任一条件成立时都按 `foreground_interval` 检查，`draft_monitor.pointer_takeover_active` 报告该状态；新的接管会刷新窗口，出现过未确认草稿则继续按草稿状态保持活跃，直到确认且接管窗口过期。
+
+如果对草稿中的指示有疑问，不要把猜测当作用户意图，也不要发送草稿。应直接在同一个草稿框中、用户指示之后追加一个中括号包裹的简短问题，例如 `[这里是指停止当前步骤，还是停止整个任务？]`，然后等待用户修改或确认。
 
 `status`、`draft_status`、`events`、`wait_draft` 和干预响应只读，不会自动确认草稿。模型吸收该修订后，必须用精确修订号调用 `acknowledge_draft`。若之后已有更新修订，只确认传入的旧修订，不会连带确认新草稿。不要替用户按发送键。
 

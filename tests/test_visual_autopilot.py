@@ -12,6 +12,7 @@ class FakeAutoWorld:
         self.config = dict(config)
         self.running = False
         self.stopped = False
+        self.bursts = 0
         self.current_scene = {
             "rev": 7,
             "captured_ms": time.time() * 1000.0,
@@ -24,6 +25,10 @@ class FakeAutoWorld:
 
     def start(self):
         self.running = True
+        return self.status()
+
+    def trigger_burst(self):
+        self.bursts += 1
         return self.status()
 
     def stop(self):
@@ -86,6 +91,8 @@ class VisualAutopilotTests(unittest.TestCase):
         self.assertEqual(config["window_hwnd"], 1234)
         self.assertEqual(config["interval_s"], 0.5)
         self.assertEqual(config["idle_interval_s"], 2.0)
+        self.assertEqual(config["burst_interval_s"], 0.10)
+        self.assertEqual(config["burst_duration_ms"], 1500.0)
         self.assertEqual(config["analysis_width"], 256)
         self.assertTrue(world.running)
         self.assertEqual(context["scene_rev"], 7)
@@ -142,6 +149,19 @@ class VisualAutopilotTests(unittest.TestCase):
         context = self.daemon._visual_context_summary(1234)
         self.assertEqual(context["source_image"], "none")
         self.assertLess(len(json.dumps(context, ensure_ascii=True)), 2048)
+
+    def test_action_burst_only_targets_autopilot_owned_world(self):
+        self.daemon.on_workspace_follow_result({
+            "status": "applied", "mode": "split", "target_hwnd": 1234,
+        })
+        world = self.created[0][1]
+        self.assertTrue(self.daemon._trigger_visual_action_burst())
+        self.assertTrue(self.daemon._trigger_visual_action_burst())
+        self.assertEqual(world.bursts, 2)
+
+        self.daemon.visual_world_owner = "manual"
+        self.assertFalse(self.daemon._trigger_visual_action_burst())
+        self.assertEqual(world.bursts, 2)
 
 
 if __name__ == "__main__":

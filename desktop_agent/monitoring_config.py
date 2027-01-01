@@ -11,6 +11,8 @@ DEFAULT_VISUAL_AUTOPILOT_CONFIG = {
     "enabled": True,
     "interval_s": 0.5,
     "idle_interval_s": 2.0,
+    "burst_interval_s": 0.10,
+    "burst_duration_ms": 1500,
     "analysis_width": 256,
     "stable_ms": 250.0,
     "history": 120,
@@ -88,6 +90,12 @@ def normalize_visual_autopilot_config(config):
         raise ValueError("visual autopilot interval_s must be 0.20..5.0")
     if not math.isfinite(idle) or idle < interval or idle > 30.0:
         raise ValueError("visual autopilot idle_interval_s must be interval_s..30.0")
+    burst_interval = float(normalized["burst_interval_s"])
+    if not math.isfinite(burst_interval) or burst_interval < 0.05 or burst_interval > interval:
+        raise ValueError("visual autopilot burst_interval_s must be 0.05..interval_s")
+    burst_duration = float(normalized["burst_duration_ms"])
+    if not math.isfinite(burst_duration) or burst_duration < 200 or burst_duration > 10000:
+        raise ValueError("visual autopilot burst_duration_ms must be 200..10000")
     analysis_width = int(normalized["analysis_width"])
     if analysis_width < 64 or analysis_width > 960:
         raise ValueError("visual autopilot analysis_width must be 64..960")
@@ -107,6 +115,8 @@ def normalize_visual_autopilot_config(config):
         "enabled": normalized["enabled"],
         "interval_s": interval,
         "idle_interval_s": idle,
+        "burst_interval_s": burst_interval,
+        "burst_duration_ms": burst_duration,
         "analysis_width": analysis_width,
         "stable_ms": stable_ms,
         "history": history,

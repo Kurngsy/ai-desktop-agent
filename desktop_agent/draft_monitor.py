@@ -86,6 +86,7 @@ class DraftMonitor:
         self.polling_mode = "active"
         self.current_interval = self.interval
         self.foreground_active = False
+        self.pointer_takeover_active = False
         self._wake_generation = 0
         self._waiters = 0
 
@@ -114,6 +115,17 @@ class DraftMonitor:
         except Exception:
             return False
 
+    def _pointer_takeover_active(self):
+        checker = getattr(
+            self.daemon, "draft_monitor_pointer_takeover_active", None
+        )
+        if not callable(checker):
+            return False
+        try:
+            return bool(checker())
+        except Exception:
+            return False
+
     def _target_is_foreground(self):
         try:
             foreground_hwnd = int(BASE.user32.GetForegroundWindow() or 0)
@@ -132,17 +144,22 @@ class DraftMonitor:
 
     def _poll_policy(self):
         foreground_active = self._target_is_foreground()
+        pointer_takeover_active = self._pointer_takeover_active()
         with self.condition:
             waiters = self._waiters
             self.foreground_active = foreground_active
+            self.pointer_takeover_active = pointer_takeover_active
         if (
             foreground_active
+            or pointer_takeover_active
             or waiters > 0
             or self.unacknowledged_draft() is not None
             or self._daemon_work_active()
         ):
             return "active", (
-                self.foreground_interval if foreground_active else self.interval
+                self.foreground_interval
+                if foreground_active or pointer_takeover_active
+                else self.interval
             )
         return "idle", self.idle_interval
 
@@ -370,6 +387,9 @@ class DraftMonitor:
                 "polling_mode": self.polling_mode,
                 "current_interval": self.current_interval,
                 "foreground_active": bool(self.foreground_active),
+                "pointer_takeover_active": bool(
+                    self.pointer_takeover_active
+                ),
                 "revision": self.revision,
                 "acknowledged_revision": self.acknowledged_revision,
                 "pending_intervention": bool(

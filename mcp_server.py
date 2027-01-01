@@ -127,6 +127,20 @@ TOOLS = [
                         "delay_ms": {"type": "number", "minimum": 0, "maximum": 5000, "default": 250},
                         "max_width": {"type": "integer", "minimum": 320, "maximum": 3840},
                         "quality": {"type": "integer", "minimum": 20, "maximum": 95},
+                        "expect_color": {
+                            "type": "object",
+                            "description": "Optional explicit color assertion for the returned readback crop.",
+                            "properties": {
+                                "rgb": {
+                                    "type": "array",
+                                    "items": {"type": "integer", "minimum": 0, "maximum": 255},
+                                    "minItems": 3,
+                                    "maxItems": 3,
+                                },
+                                "tolerance": {"type": "number", "minimum": 0, "maximum": 255, "default": 35},
+                            },
+                            "required": ["rgb"],
+                        },
                     },
                 },
             },
@@ -167,6 +181,20 @@ TOOLS = [
                         "delay_ms": {"type": "number", "minimum": 0, "maximum": 5000, "default": 250},
                         "max_width": {"type": "integer", "minimum": 320, "maximum": 3840},
                         "quality": {"type": "integer", "minimum": 20, "maximum": 95},
+                        "expect_color": {
+                            "type": "object",
+                            "description": "Optional explicit color assertion for the returned readback crop.",
+                            "properties": {
+                                "rgb": {
+                                    "type": "array",
+                                    "items": {"type": "integer", "minimum": 0, "maximum": 255},
+                                    "minItems": 3,
+                                    "maxItems": 3,
+                                },
+                                "tolerance": {"type": "number", "minimum": 0, "maximum": 255, "default": 35},
+                            },
+                            "required": ["rgb"],
+                        },
                     },
                 },
             },
@@ -465,6 +493,7 @@ class DesktopMCPServer:
                         "For self-drawn sliders, knobs and pixel-size controls, attach readback:{region,delay_ms,max_width,quality} "
                         "to desktop_act or desktop_sequence, inspect the returned image after every adjustment, and only then "
                         "nudge again. Re-read the control after app restart, tool switch or undo instead of assuming prior state. "
+                        "When the expected outcome has an explicit color, add readback.expect_color:{rgb:[r,g,b],tolerance:35}; it returns mechanical confirmed/failed/unverified evidence for that crop instead of inferring semantics from generic visual change. "
                         "When the same multi-step UI workflow is likely to repeat (for example many drawing strokes or repeated "
                         "control adjustments), define a bounded reusable desktop_skill instead of issuing the same actions manually "
                         "each time, then run it by name. Use require_confirmation:false only for deterministic bounded sequences "
@@ -480,7 +509,8 @@ class DesktopMCPServer:
                         "choose your own method only where the user left it unspecified. "
                         "desktop_observe includes draft_monitor; treat an actionable unacknowledged draft as live user steering. "
                         "If the value is clearly an unfinished IME/composition fragment and is still changing, re-observe before consequential actions. "
-                        "After incorporating the latest meaningful revision, call desktop_acknowledge_draft with that exact observed revision."
+                        "After incorporating the latest meaningful revision, call desktop_acknowledge_draft with that exact observed revision. "
+                        "If any draft instruction is unclear, do not guess: type a concise question directly into the same draft box after the instruction, wrapped in square brackets, and wait for the user; never send the draft."
                         " Default to quiet execution until completion: after a tool result, immediately call the next necessary tool "
                         "without narrating progress, restating the plan, or summarizing intermediate phases. "
                         "Emit text before completion only for a blocker requiring user action, genuine confirmation, a live draft change, "

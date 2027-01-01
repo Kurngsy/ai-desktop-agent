@@ -262,6 +262,12 @@ class DesktopMCPSession:
             "revision": int(status.get("revision", 0) or 0),
             "acknowledged_revision": int(status.get("acknowledged_revision", 0) or 0),
             "pending_intervention": bool(status.get("pending_intervention")),
+            "polling_mode": status.get("polling_mode"),
+            "current_interval": status.get("current_interval"),
+            "foreground_active": bool(status.get("foreground_active")),
+            "pointer_takeover_active": bool(
+                status.get("pointer_takeover_active")
+            ),
             "current": projected,
             "last_error": status.get("last_error"),
         }
@@ -961,7 +967,7 @@ class DesktopMCPSession:
             raise AgentRequestError(
                 "readback must be an object",
                 kind="invalid_observation_options",
-                hint="Use readback:{region:[x,y,w,h],delay_ms:250,max_width:1600,quality:90}.",
+                hint="Use readback:{region:[x,y,w,h],delay_ms:250,max_width:1600,quality:90} and optionally expect_color:{rgb:[r,g,b],tolerance:35}.",
             )
         try:
             delay_ms = float(readback.get("delay_ms", 250))
@@ -975,14 +981,95 @@ class DesktopMCPSession:
                 "readback delay_ms must be between 0 and 5000",
                 kind="invalid_observation_options",
             )
+        expected_color = self._prepare_color_expectation(
+            readback.get("expect_color")
+        )
         detail_arguments = {
-            key: value for key, value in readback.items() if key != "delay_ms"
+            key: value for key, value in readback.items()
+            if key not in ("delay_ms", "expect_color")
         }
         detail_arguments["image_mode"] = "detail"
         self._detail_options(detail_arguments)
         return {
             "delay_ms": delay_ms,
             "detail_arguments": detail_arguments,
+            "expect_color": expected_color,
+        }
+
+    @staticmethod
+    def _prepare_color_expectation(raw):
+        if raw is None:
+            return None
+        if not isinstance(raw, dict):
+            raise AgentRequestError(
+                "readback expect_color must be an object",
+                kind="invalid_observation_options",
+                hint="Use expect_color:{rgb:[r,g,b],tolerance:35}.",
+            )
+        rgb = raw.get("rgb")
+        if (
+            not isinstance(rgb, list)
+            or len(rgb) != 3
+            or any(isinstance(value, bool) or not isinstance(value, int) for value in rgb)
+            or any(value < 0 or value > 255 for value in rgb)
+        ):
+            raise AgentRequestError(
+                "expect_color rgb must contain three integers from 0 to 255",
+                kind="invalid_observation_options",
+            )
+        tolerance = raw.get("tolerance", 35)
+        if (
+            isinstance(tolerance, bool)
+            or not isinstance(tolerance, (int, float))
+            or not math.isfinite(float(tolerance))
+            or tolerance < 0
+            or tolerance > 255
+        ):
+            raise AgentRequestError(
+                "expect_color tolerance must be between 0 and 255",
+                kind="invalid_observation_options",
+            )
+        return {"rgb": list(rgb), "tolerance": float(tolerance)}
+
+    @staticmethod
+    def _evaluate_color_expectation(expected, images):
+        if expected is None:
+            return None
+        if not images:
+            return {
+                "status": "unverified",
+                "expected_rgb": list(expected["rgb"]),
+                "tolerance": expected["tolerance"],
+                "reason": "readback_image_missing",
+            }
+        try:
+            image = Image.open(BytesIO(images[0]["data"])).convert("RGB")
+            resampling = getattr(Image, "Resampling", Image).BILINEAR
+            pixels = list(image.resize((64, 64), resampling).getdata())
+            actual = [
+                int(round(sum(pixel[channel] for pixel in pixels) / float(len(pixels))))
+                for channel in range(3)
+            ]
+        except Exception as error:
+            return {
+                "status": "unverified",
+                "expected_rgb": list(expected["rgb"]),
+                "tolerance": expected["tolerance"],
+                "reason": "readback_image_decode_failed",
+                "error": "%s: %s" % (type(error).__name__, error),
+            }
+        distance = math.sqrt(
+            sum((actual[index] - expected["rgb"][index]) ** 2 for index in range(3))
+            / 3.0
+        )
+        passed = distance <= expected["tolerance"]
+        return {
+            "status": "confirmed" if passed else "failed",
+            "expected_rgb": list(expected["rgb"]),
+            "actual_rgb": actual,
+            "tolerance": expected["tolerance"],
+            "distance": round(distance, 3),
+            "method": "mean_rgb_64x64",
         }
 
     def _attach_action_readback(self, result, prepared):
@@ -1001,6 +1088,16 @@ class DesktopMCPSession:
             "delay_ms": round(delay_ms, 2),
             "observation": metadata,
         }
+        color_check = self._evaluate_color_expectation(
+            prepared.get("expect_color"), images
+        )
+        if color_check is not None:
+            result["readback"]["expect_color"] = color_check
+            result["verification"] = {
+                "status": color_check["status"],
+                "kind": "color_readback",
+                "expect_color": color_check,
+            }
         return result, images
 
     @staticmethod

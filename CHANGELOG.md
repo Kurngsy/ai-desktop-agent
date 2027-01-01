@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Visual Autopilot `focus` now ranks regions using a rolling 5 second change window and exposes `samples`, `change_count_recent`, `change_rate_hz`, `observed_ms` and `confidence` in addition to motion, edge density, stability and AI annotations.
+- Successful input actions trigger a short high-cadence Visual Autopilot burst (default 100 ms samples for 1.5 seconds) before returning to normal idle backoff, improving detection of stroke completion and brief submit/loading transitions without raising steady-state capture cost.
+- `desktop_act` and `desktop_sequence` readback now accept optional `expect_color:{rgb,tolerance}`. The returned crop is reduced to mean RGB and produces explicit `confirmed`, `failed` or `unverified` verification instead of treating generic pixel change as semantic success.
+- Pointer takeover now yields immediately: motion stops before remaining steps and skips its settle wait, clicks and drag setup are suppressed, drag always releases the mouse button, scroll positioning does not send wheel input, and interference returns `pointer_takeover` or `pointer_moved_during_scroll` for the caller to re-observe.
+- External-interference jobs no longer block on a synchronous post-interference full-frame comparison. They return `context_capture_skipped:true` and `resume_guidance`, even when context capture is enabled, so user input takes priority over diagnostic capture.
+- Confirmed pointer takeover now arms Draft Monitor fast polling for 30 seconds. Pointer-takeover activity is OR-ed with the target-foreground condition, so either condition selects `foreground_interval`; an unacknowledged draft keeps polling active after the takeover window expires.
+- Managed desktop-control instructions and `AI_USAGE.md` now tell the model to append any question about a draft instruction directly inside the same draft box, after the instruction and wrapped in square brackets, instead of guessing or sending the draft.
+
 ## 1.0.3 - 2027-01-01
 
 - Workspace-follower occupancy now respects visible Z-order. A left-side window underneath ChatGPT no longer counts as occupying the left half when ChatGPT already covers the complement required by the right-side target, so deliberately placing ChatGPT on the left is preserved and does not trigger `yield` or minimization when the right app is clicked. Windows above ChatGPT still count as real blockers; true `yield` only releases topmost and never moves or minimizes ChatGPT. Repeated-yield status now refreshes the observed agent rectangle and foreground handle.

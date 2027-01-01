@@ -10,6 +10,7 @@ from unittest import mock
 from PIL import Image
 
 from desktop_agent.bridge import ModelObservation
+from desktop_agent.errors import AgentRequestError
 from mcp_server import DesktopMCPServer, DesktopMCPSession, TOOLS
 
 
@@ -439,6 +440,14 @@ class MCPServerTests(unittest.TestCase):
             initialized["result"]["instructions"],
         )
         self.assertIn(
+            "type a concise question directly into the same draft box",
+            initialized["result"]["instructions"],
+        )
+        self.assertIn(
+            "wrapped in square brackets",
+            initialized["result"]["instructions"],
+        )
+        self.assertIn(
             "total scheduled span is capped at 30 seconds",
             initialized["result"]["instructions"],
         )
@@ -448,6 +457,10 @@ class MCPServerTests(unittest.TestCase):
         )
         self.assertIn(
             "set pace_ms (0..1000) when the target drops fast input",
+            initialized["result"]["instructions"],
+        )
+        self.assertIn(
+            "readback.expect_color",
             initialized["result"]["instructions"],
         )
         self.assertIn(
@@ -483,6 +496,11 @@ class MCPServerTests(unittest.TestCase):
         sequence = next(item for item in TOOLS if item["name"] == "desktop_sequence")
         self.assertIn("compact dispatch summary", sequence["description"])
         self.assertIn("pace_ms", sequence["description"])
+        act = next(item for item in TOOLS if item["name"] == "desktop_act")
+        self.assertIn(
+            "expect_color",
+            act["inputSchema"]["properties"]["readback"]["properties"],
+        )
 
     def test_prism_switch_hides_and_gates_tools_while_mcp_stays_registered(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1291,6 +1309,51 @@ class MCPServerTests(unittest.TestCase):
         self.assertEqual(params["region"], [100, 50, 300, 180])
         self.assertEqual(params["max_width"], 1400)
         self.assertEqual(params["quality"], 92)
+
+    def test_readback_expect_color_confirms_or_rejects_explicit_rgb(self):
+        image = Image.new("RGB", (64, 64), (245, 25, 20))
+        encoded = BytesIO()
+        image.save(encoded, format="JPEG", quality=95)
+        images = [{"mime_type": "image/jpeg", "data": encoded.getvalue()}]
+
+        expected = self.server.session._prepare_color_expectation({
+            "rgb": [240, 30, 25],
+            "tolerance": 35,
+        })
+        confirmed = self.server.session._evaluate_color_expectation(expected, images)
+        self.assertEqual(confirmed["status"], "confirmed")
+        self.assertLessEqual(confirmed["distance"], 35)
+        self.assertEqual(confirmed["method"], "mean_rgb_64x64")
+
+        wrong = self.server.session._prepare_color_expectation({
+            "rgb": [20, 30, 240],
+            "tolerance": 35,
+        })
+        failed = self.server.session._evaluate_color_expectation(wrong, images)
+        self.assertEqual(failed["status"], "failed")
+        self.assertGreater(failed["distance"], 35)
+
+        prepared = self.server.session._prepare_action_readback({
+            "region": [0, 0, 64, 64],
+            "delay_ms": 0,
+            "expect_color": {"rgb": [240, 30, 25]},
+        })
+        self.assertEqual(prepared["expect_color"]["tolerance"], 35.0)
+        self.assertNotIn("expect_color", prepared["detail_arguments"])
+        with mock.patch.object(
+            self.server.session,
+            "_detail_snapshot",
+            return_value=({"ok": True, "image": {"mode": "detail"}}, images),
+        ):
+            attached, returned_images = self.server.session._attach_action_readback(
+                {"ok": True}, prepared
+            )
+        self.assertEqual(attached["verification"]["status"], "confirmed")
+        self.assertEqual(attached["readback"]["expect_color"]["status"], "confirmed")
+        self.assertEqual(returned_images, images)
+
+        with self.assertRaises(AgentRequestError):
+            self.server.session._prepare_color_expectation({"rgb": [1, 2]})
 
     def test_sequence_readback_runs_once_after_all_key_nudges(self):
         self.state.draft_acknowledged = self.state.draft_revision

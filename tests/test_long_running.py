@@ -23,9 +23,13 @@ class DraftPolicyFakeDaemon:
     def __init__(self):
         self.events = FakeEventBus()
         self.fast = False
+        self.pointer_takeover = False
 
     def draft_monitor_should_poll_fast(self):
         return self.fast
+
+    def draft_monitor_pointer_takeover_active(self):
+        return self.pointer_takeover
 
 
 class DraftAdaptiveIntervalTests(unittest.TestCase):
@@ -72,6 +76,50 @@ class DraftAdaptiveIntervalTests(unittest.TestCase):
         ):
             self.assertEqual(monitor._poll_policy(), ("idle", None))
             self.assertFalse(monitor.foreground_active)
+
+    def test_pointer_takeover_is_or_with_foreground_for_fast_polling(self):
+        fake = DraftPolicyFakeDaemon()
+        monitor = agent_daemon.DraftMonitor(
+            fake,
+            {
+                "window_hwnd": 198704,
+                "interval": 1.0,
+                "foreground_interval": 0.50,
+                "idle_interval": None,
+            },
+        )
+        with mock.patch.object(
+            agent_daemon.BASE.user32, "GetForegroundWindow", return_value=9
+        ):
+            self.assertEqual(monitor._poll_policy(), ("idle", None))
+            fake.pointer_takeover = True
+            self.assertEqual(monitor._poll_policy(), ("active", 0.50))
+            self.assertTrue(monitor.pointer_takeover_active)
+            self.assertFalse(monitor.foreground_active)
+        with mock.patch.object(
+            agent_daemon.BASE.user32, "GetForegroundWindow", return_value=198704
+        ):
+            fake.pointer_takeover = False
+            self.assertEqual(monitor._poll_policy(), ("active", 0.50))
+            self.assertTrue(monitor.foreground_active)
+            self.assertFalse(monitor.pointer_takeover_active)
+
+    def test_pointer_takeover_fast_window_expires(self):
+        with tempfile.TemporaryDirectory() as runtime:
+            daemon = agent_daemon.AgentDaemon("127.0.0.1", 0, runtime)
+            try:
+                with mock.patch.object(
+                    agent_daemon.time, "monotonic", side_effect=[100.0, 129.0, 130.1]
+                ):
+                    daemon._note_pointer_takeover()
+                    self.assertTrue(
+                        daemon.draft_monitor_pointer_takeover_active()
+                    )
+                    self.assertFalse(
+                        daemon.draft_monitor_pointer_takeover_active()
+                    )
+            finally:
+                daemon.close()
 
     def test_idle_interval_cannot_be_shorter_than_active_interval(self):
         with self.assertRaises(ValueError):

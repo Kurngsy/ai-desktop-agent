@@ -306,6 +306,11 @@ class VisualWorldMemoryTests(unittest.TestCase):
         self.assertEqual(first["id"], region_id)
         self.assertIn("ai_annotation", first["reasons"])
         self.assertIn("priority_score", first)
+        self.assertEqual(focus["window_ms"], 5000.0)
+        self.assertGreaterEqual(first["samples"], 2)
+        self.assertIn("confidence", first)
+        self.assertIn("change_rate_hz", first)
+        self.assertGreaterEqual(first["change_count_recent"], 1)
 
     def test_annotation_becomes_stale_once_when_its_own_pixels_materially_change(self):
         dark = solid(180, 120, (0, 0, 0))
@@ -745,6 +750,27 @@ class VisualWorldLifecycleTests(unittest.TestCase):
         self.assertAlmostEqual(world._next_run_delay(0.10, 0.80, 0, 9, False, False), 0.80)
         self.assertAlmostEqual(world._next_run_delay(0.10, 0.80, 0, 9, True, False), 0.10)
         self.assertAlmostEqual(world._next_run_delay(0.10, 0.80, 0, 9, False, True), 0.10)
+
+    def test_action_burst_temporarily_overrides_idle_backoff(self):
+        clock = FakeClock()
+        world = VisualWorld(
+            FakeCapture([solid(160, 100, (0, 0, 0))]),
+            now_ms=clock.epoch_ms,
+            monotonic=clock.monotonic,
+        )
+        world.configure({
+            "interval_s": 0.20,
+            "idle_interval_s": 0.80,
+            "burst_interval_s": 0.10,
+            "burst_duration_ms": 1000,
+        })
+        self.assertFalse(world.status()["burst_active"])
+        status = world.trigger_burst()
+        self.assertTrue(status["burst_active"])
+        self.assertGreater(status["burst_remaining_ms"], 900.0)
+        self.assertEqual(world.status()["config"]["burst_interval_s"], 0.10)
+        clock.now += 1.1
+        self.assertFalse(world.status()["burst_active"])
 
 
 if __name__ == "__main__":

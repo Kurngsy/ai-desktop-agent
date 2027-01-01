@@ -20,9 +20,13 @@ class FakeDaemon:
     def __init__(self):
         self.events = FakeEventBus()
         self.fast = False
+        self.pointer_takeover = False
 
     def draft_monitor_should_poll_fast(self):
         return self.fast
+
+    def draft_monitor_pointer_takeover_active(self):
+        return self.pointer_takeover
 
     def find_window_info(self, title_contains=None, window_hwnd=None):
         return {
@@ -160,6 +164,50 @@ class DraftMonitorTests(unittest.TestCase):
             finally:
                 monitor.stop()
 
+    def test_pointer_takeover_wakes_idle_monitor_at_foreground_cadence(self):
+        fake_daemon = FakeDaemon()
+        inspector = MutableInspector()
+        inspector.value = ""
+        monitor = agent_daemon.DraftMonitor(
+            fake_daemon,
+            {
+                "window_title_contains": "ChatGPT",
+                "interval": 1.0,
+                "foreground_interval": 0.10,
+                "idle_interval": None,
+            },
+        )
+        with mock.patch.object(agent_daemon.BASE, "UIAInspector", return_value=inspector), \
+                mock.patch.object(agent_daemon.BASE.user32, "GetForegroundWindow", return_value=99), \
+                mock.patch.object(agent_daemon.BASE, "window_title", return_value="Editor"):
+            monitor.start()
+            try:
+                time.sleep(0.15)
+                self.assertEqual(monitor.polling_mode, "idle")
+
+                fake_daemon.pointer_takeover = True
+                monitor.wake_for_activity()
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline and monitor.samples < 1:
+                    time.sleep(0.02)
+                self.assertGreaterEqual(monitor.samples, 1)
+                self.assertEqual(monitor.polling_mode, "active")
+                self.assertEqual(monitor.current_interval, 0.10)
+                self.assertTrue(monitor.status()["pointer_takeover_active"])
+                self.assertFalse(monitor.status()["foreground_active"])
+
+                fake_daemon.pointer_takeover = False
+                monitor.acknowledge_current()
+                monitor.wake_for_activity()
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline:
+                    if monitor.polling_mode == "idle":
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(monitor.polling_mode, "idle")
+            finally:
+                monitor.stop()
+
     def test_resident_monitor_publishes_each_latest_draft_revision(self):
         fake_daemon = FakeDaemon()
         inspector = MutableInspector()
@@ -265,6 +313,102 @@ class DraftMonitorTests(unittest.TestCase):
 
 
 class DraftInterruptTests(unittest.TestCase):
+    def test_instrumented_move_yields_immediately_when_user_moves_pointer(self):
+        with mock.patch.object(
+            agent_daemon.BASE, "cursor_position", side_effect=[(0, 0), (90, 40), (90, 40)]
+        ), mock.patch.object(
+            agent_daemon.BASE.user32, "SetCursorPos", return_value=True
+        ) as set_pos, mock.patch.object(agent_daemon, "interruptible_sleep"):
+            telemetry = agent_daemon.instrumented_move_to(
+                100, 0, 0.5, settle_ms=500.0
+            )
+        self.assertTrue(telemetry["external_pointer_interference"])
+        self.assertTrue(telemetry["aborted_for_pointer_takeover"])
+        self.assertEqual(telemetry["executed_steps"], 1)
+        self.assertEqual(set_pos.call_count, 1)
+
+    def test_drag_yields_to_user_and_always_releases_button(self):
+        buttons = []
+
+        def fake_move(x, y, duration, **kwargs):
+            if kwargs.get("emit_mouse_moves"):
+                return {
+                    "start_position": [0, 0],
+                    "target_position": [int(x), int(y)],
+                    "end_position": [30, 20],
+                    "external_pointer_interference": True,
+                    "pointer_on_target": False,
+                }
+            return {
+                "start_position": [0, 0],
+                "target_position": [int(x), int(y)],
+                "end_position": [int(x), int(y)],
+                "external_pointer_interference": False,
+                "pointer_on_target": True,
+            }
+
+        with mock.patch.object(agent_daemon, "instrumented_move_to", side_effect=fake_move), \
+                mock.patch.object(
+                    agent_daemon.BASE,
+                    "mouse_event",
+                    side_effect=lambda flag, data=0, dx=0, dy=0: buttons.append(flag),
+                ), mock.patch.object(agent_daemon, "interruptible_sleep"):
+            with self.assertRaises(agent_daemon.ExternalInterferenceError) as caught:
+                agent_daemon.interruptible_drag(
+                    0, 0, 80, 0, duration=0.1, button="left", interrupt_check=lambda: None
+                )
+        self.assertEqual(caught.exception.telemetry["kind"], "pointer_takeover")
+        self.assertEqual(
+            buttons,
+            [agent_daemon.BASE.MOUSEEVENTF_LEFTDOWN, agent_daemon.BASE.MOUSEEVENTF_LEFTUP],
+        )
+
+    def test_pointer_takeover_skips_blocking_post_interference_capture(self):
+        with tempfile.TemporaryDirectory() as runtime:
+            daemon = agent_daemon.AgentDaemon("127.0.0.1", 0, runtime)
+            try:
+                daemon.configure_context({"enabled": True})
+                captured = []
+
+                def fake_capture(label, metadata=None):
+                    captured.append(label)
+                    if label != "before_action":
+                        raise AssertionError("interference must return before full-frame capture")
+                    return {"id": "context-before", "label": label}
+
+                daemon._capture_observation_context = fake_capture
+                job = {
+                    "id": "job-takeover",
+                    "op": "key",
+                    "params": {"combo": "ctrl+a", "op": "key"},
+                    "status": "queued",
+                    "started_ms": None,
+                    "finished_ms": None,
+                    "result": None,
+                    "error": None,
+                    "auto_stage": False,
+                    "stage": None,
+                    "timings_ms": {},
+                }
+                with mock.patch.object(
+                    agent_daemon.BASE.user32, "GetForegroundWindow", return_value=0
+                ), mock.patch.object(
+                    agent_daemon.BASE,
+                    "press_combo",
+                    side_effect=agent_daemon.ExternalInterferenceError(
+                        "user took over", {"kind": "pointer_takeover"}
+                    ),
+                ):
+                    daemon._run_job_serialized(job)
+                self.assertEqual(job["status"], "interference")
+                self.assertTrue(job["error"]["context_capture_skipped"])
+                self.assertEqual(captured, ["before_action"])
+                self.assertTrue(
+                    daemon.draft_monitor_pointer_takeover_active()
+                )
+            finally:
+                daemon.close()
+
     def test_instrumented_move_stops_before_remaining_steps(self):
         draft = {"revision": 9, "value": "停止操作", "priority": 1000}
         checks = [0]

@@ -362,6 +362,7 @@ DRAFT_ACTIVITY_EXEMPT_METHODS = frozenset((
     "configure_stage",
     "shutdown",
 ))
+DRAFT_POINTER_TAKEOVER_ACTIVE_S = 30.0
 
 
 
@@ -583,6 +584,8 @@ def instrumented_move_to(
     samples = []
     max_deviation = 0.0
     deviation_events = 0
+    interference_detected = False
+    executed_steps = 0
     started = time.perf_counter()
     for index in range(1, steps + 1):
         if interrupt_check is not None:
@@ -600,6 +603,8 @@ def instrumented_move_to(
                 deviation_events += 1
                 if len(samples) < 20:
                     samples.append({"step": index - 1, "expected": list(expected_previous), "actual": [int(actual_x), int(actual_y)], "deviation": round(deviation, 2)})
+                interference_detected = True
+                break
         t = index / float(steps)
         eased = t * t * (3.0 - 2.0 * t)
         planned_x = int(round(start_x + (target_x - start_x) * eased))
@@ -609,6 +614,7 @@ def instrumented_move_to(
         elif not BASE.user32.SetCursorPos(planned_x, planned_y):
             raise OSError("SetCursorPos failed during instrumented movement")
         expected_previous = (planned_x, planned_y)
+        executed_steps = index
         if index < steps and interval > 0:
             interruptible_sleep(interval, interrupt_check)
     # Wait one final interval so a concurrent human movement can be observed.
@@ -619,7 +625,7 @@ def instrumented_move_to(
     max_deviation = max(max_deviation, final_deviation)
     post_samples = [{"t_ms": 0, "position": [int(final_x), int(final_y)]}]
     monitor_started = time.perf_counter()
-    monitor_seconds = max(0.0, float(settle_ms)) / 1000.0
+    monitor_seconds = 0.0 if interference_detected else max(0.0, float(settle_ms)) / 1000.0
     while time.perf_counter() - monitor_started < monitor_seconds:
         interruptible_sleep(
             min(0.02, max(0.0, monitor_seconds - (time.perf_counter() - monitor_started))),
@@ -639,6 +645,7 @@ def instrumented_move_to(
         "end_position": [int(final_x), int(final_y)],
         "duration_ms": round(duration * 1000.0, 2),
         "steps": steps,
+        "executed_steps": executed_steps,
         "max_path_deviation_px": round(max_deviation, 2),
         "deviation_events": deviation_events,
         "final_deviation_px": round(final_deviation, 2),
@@ -646,6 +653,7 @@ def instrumented_move_to(
         "post_samples": post_samples,
         "external_pointer_interference": bool(max_deviation > deviation_tolerance or final_deviation > final_tolerance),
         "pointer_on_target": bool(final_deviation <= final_tolerance),
+        "aborted_for_pointer_takeover": interference_detected,
     }
     return telemetry
 
@@ -688,6 +696,9 @@ def smooth_scroll(steps, duration, horizontal=False, deviation_tolerance=20.0, i
         max_deviation = max(max_deviation, deviation)
         if deviation > deviation_tolerance and len(samples) < 20:
             samples.append({"event": index + 1, "position": [int(px), int(py)], "deviation": round(deviation, 2)})
+        if deviation > deviation_tolerance:
+            max_deviation = max(max_deviation, deviation)
+            break
     interruptible_sleep(0.05, interrupt_check)
     end_x, end_y = BASE.cursor_position()
     max_deviation = max(max_deviation, math.hypot(end_x - start_x, end_y - start_y))
@@ -709,6 +720,11 @@ def interruptible_drag(x1, y1, x2, y2, duration=0.6, button="left", interrupt_ch
     start_telemetry = instrumented_move_to(
         x1, y1, 0.0, settle_ms=0.0, interrupt_check=interrupt_check
     )
+    if start_telemetry.get("external_pointer_interference"):
+        raise ExternalInterferenceError(
+            "user pointer activity interrupted drag setup; drag suppressed",
+            {"kind": "pointer_takeover", "motion": start_telemetry},
+        )
     BASE.mouse_event(down_flag)
     try:
         interruptible_sleep(0.08, interrupt_check)
@@ -721,6 +737,11 @@ def interruptible_drag(x1, y1, x2, y2, duration=0.6, button="left", interrupt_ch
         interruptible_sleep(0.04, interrupt_check)
     finally:
         BASE.mouse_event(up_flag)
+    if motion.get("external_pointer_interference"):
+        raise ExternalInterferenceError(
+            "user pointer activity interrupted drag; mouse button released",
+            {"kind": "pointer_takeover", "start_motion": start_telemetry, "motion": motion},
+        )
     x, y = BASE.cursor_position()
     return {
         "ok": True,
@@ -857,6 +878,7 @@ class AgentDaemon:
         self.request_active_count = 0
         self.visual_background_keepalive_count = 0
         self.last_agent_input_end = 0.0
+        self.last_pointer_takeover_monotonic = 0.0
         self.window_policy_lock = threading.RLock()
         self.bound_window = None
         self.stage_lock = threading.RLock()
@@ -1490,6 +1512,8 @@ class AgentDaemon:
                 "window_hwnd": target_hwnd,
                 "interval_s": config["interval_s"],
                 "idle_interval_s": config["idle_interval_s"],
+                "burst_interval_s": config["burst_interval_s"],
+                "burst_duration_ms": config["burst_duration_ms"],
                 "analysis_width": config["analysis_width"],
                 "stable_ms": config["stable_ms"],
                 "history": config["history"],
@@ -1513,6 +1537,18 @@ class AgentDaemon:
                 "config": dict(config),
             })
             return True
+
+    def _trigger_visual_action_burst(self):
+        with self.visual_lock:
+            world = self.visual_world
+            owned = self.visual_world_owner == "autopilot"
+        if world is None or not owned:
+            return False
+        try:
+            world.trigger_burst()
+            return True
+        except Exception:
+            return False
 
     def on_workspace_follow_result(self, result):
         with self.visual_autopilot_lock:
@@ -2810,6 +2846,7 @@ class AgentDaemon:
                     })
             finally:
                 self.end_agent_input()
+        self._trigger_visual_action_burst()
         return {
             "ok": True,
             "run_id": run_id,
@@ -2911,6 +2948,19 @@ class AgentDaemon:
             monitor = getattr(self, "draft_monitor", None)
         if monitor is not None and hasattr(monitor, "wake_for_activity"):
             monitor.wake_for_activity()
+
+    def _note_pointer_takeover(self):
+        with self.input_state_lock:
+            self.last_pointer_takeover_monotonic = time.monotonic()
+        self._notify_draft_monitor_activity()
+
+    def draft_monitor_pointer_takeover_active(self):
+        with self.input_state_lock:
+            last = float(self.last_pointer_takeover_monotonic or 0.0)
+        return bool(
+            last > 0.0
+            and time.monotonic() - last <= DRAFT_POINTER_TAKEOVER_ACTIVE_S
+        )
 
     def begin_request_activity(self):
         with self.input_state_lock:
@@ -6130,6 +6180,11 @@ class AgentDaemon:
                     final_tolerance=float(params.get("final_tolerance_px", 8.0)),
                     interrupt_check=action_draft_check,
                 )
+                if telemetry.get("external_pointer_interference"):
+                    raise ExternalInterferenceError(
+                        "user pointer activity interrupted movement; automation yielded",
+                        {"kind": "pointer_takeover", "motion": telemetry},
+                    )
                 result = {"ok": True, "x": telemetry["end_position"][0], "y": telemetry["end_position"][1], "moved": True, "motion_telemetry": telemetry}
             elif op == "click":
                 interval = float(params.get("interval", 0.08))
@@ -6144,6 +6199,8 @@ class AgentDaemon:
                 else:
                     cx, cy = BASE.cursor_position()
                     telemetry = {"start_position": [int(cx), int(cy)], "target_position": [int(cx), int(cy)], "end_position": [int(cx), int(cy)], "external_pointer_interference": False, "pointer_on_target": True}
+                if telemetry.get("external_pointer_interference"):
+                    raise ExternalInterferenceError("user pointer activity interrupted click; click suppressed", {"kind": "pointer_takeover", "motion": telemetry})
                 if not telemetry["pointer_on_target"]:
                     raise ExternalInterferenceError("pointer left target before click; click suppressed", {"kind": "pointer_off_target", "motion": telemetry})
                 wstate = window_after_state()
@@ -6169,11 +6226,16 @@ class AgentDaemon:
                 duration = float(params.get("duration", 0.0))
                 horizontal = bool(params.get("horizontal", False))
                 if params.get("x") is not None and params.get("y") is not None:
-                    instrumented_move_to(
+                    position_telemetry = instrumented_move_to(
                         float(params["x"]), float(params["y"]), duration,
                         settle_ms=0.0,
                         interrupt_check=action_draft_check,
                     )
+                    if position_telemetry.get("external_pointer_interference"):
+                        raise ExternalInterferenceError(
+                            "user pointer activity interrupted scroll positioning; wheel suppressed",
+                            {"kind": "pointer_takeover", "motion": position_telemetry},
+                        )
                 count, interval, telemetry = smooth_scroll(
                     steps, duration, horizontal=horizontal,
                     deviation_tolerance=float(params.get("deviation_tolerance_px", 20.0)),
@@ -6281,32 +6343,19 @@ class AgentDaemon:
                 job["result"] = result
                 job["status"] = "done"
                 job["finished_ms"] = now_ms()
+            self._trigger_visual_action_burst()
         except ExternalInterferenceError as error:
+            if (error.telemetry or {}).get("kind") in (
+                "pointer_takeover",
+                "pointer_moved_during_scroll",
+            ):
+                self._note_pointer_takeover()
             error_payload = serialize_error(error)
-            if self._context_capture_enabled(job.get("params") or {}):
-                try:
-                    if input_started:
-                        baseline = action_context or previous_action_context
-                    else:
-                        baseline = previous_action_context or action_context
-                    after_context = self._capture_observation_context(
-                        "after_external_interference",
-                        metadata={"job_id": job["id"], "op": job.get("op"), "error_kind": (error.telemetry or {}).get("kind")},
-                    )
-                    if baseline is not None:
-                        record = self._record_context_comparison(
-                            (error.telemetry or {}).get("kind", "external_interference"),
-                            baseline,
-                            after_context,
-                            metadata={"job_id": job["id"], "op": job.get("op")},
-                        )
-                        error_payload["context_id"] = record["id"]
-                        error_payload["context"] = self._public_context(record)
-                    else:
-                        error_payload["context_id"] = after_context["id"]
-                        error_payload["context_summary"] = {"before_available": False, "interpretation_hint": "no_prior_action_baseline"}
-                except Exception as context_error:
-                    error_payload["context_capture_error"] = "%s: %s" % (type(context_error).__name__, context_error)
+            # User input has priority. Return the yield decision immediately;
+            # a synchronous full-frame comparison here can wait on the camera
+            # lock and make takeover feel like a stalled task.
+            error_payload["context_capture_skipped"] = True
+            error_payload["resume_guidance"] = "Observe the current state before resuming; user input may have changed it."
             with self.jobs_lock:
                 job["error"] = error_payload
                 job["status"] = "interference"

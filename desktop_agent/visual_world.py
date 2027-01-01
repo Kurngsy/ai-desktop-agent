@@ -50,9 +50,12 @@ PROPOSAL_MOTION_THRESHOLD = 0.004
 MAX_PROPOSALS = 16
 DEFAULT_INTERVAL_S = 0.20
 DEFAULT_IDLE_INTERVAL_S = 1.0
+DEFAULT_BURST_INTERVAL_S = 0.10
+DEFAULT_BURST_DURATION_MS = 1500.0
 MIN_INTERVAL_S = 0.05
 MAX_INTERVAL_S = 5.0
 MAX_IDLE_INTERVAL_S = 30.0
+FOCUS_HISTORY_WINDOW_MS = 5000.0
 DEFAULT_HISTORY = 240
 MAX_HISTORY = 2000
 DEFAULT_MAX_REGIONS = 12
@@ -412,13 +415,21 @@ class VisualSceneTracker:
                 first_seen_rev = self.rev
                 last_changed_rev = self.rev
                 region_stable_for_ms = 0.0
+                changed_this_frame = True
+                previous_history = []
+                sample_count = 1
+                first_seen_ms = float(captured_ms)
             else:
                 old = previous_regions[best_index]
                 used.add(best_index)
                 region_id = old["id"]
                 first_seen_rev = old["first_seen_rev"]
                 old_signature_distance = _signature_distance(proposal["_signature"], old.get("_signature"))
-                if old_signature_distance > 18.0 or proposal["signals"]["motion"] > 0.008:
+                changed_this_frame = bool(
+                    old_signature_distance > 18.0
+                    or proposal["signals"]["motion"] > 0.008
+                )
+                if changed_this_frame:
                     last_changed_rev = self.rev
                     region_stable_for_ms = 0.0
                 else:
@@ -426,8 +437,24 @@ class VisualSceneTracker:
                     region_stable_for_ms = max(0.0, float(captured_ms) - old["stable_since_ms"])
                 if any(_boxes_overlap(proposal["bbox"], change["bbox"])
                        for change in analysis["changes"]):
+                    changed_this_frame = True
                     last_changed_rev = self.rev
                     region_stable_for_ms = 0.0
+                previous_history = list(old.get("_change_history") or [])
+                sample_count = int(old.get("_sample_count", 1) or 1) + 1
+                first_seen_ms = float(old.get("_first_seen_ms", captured_ms))
+            change_history = [
+                float(stamp)
+                for stamp in previous_history
+                if 0.0 <= float(captured_ms) - float(stamp) <= FOCUS_HISTORY_WINDOW_MS
+            ]
+            if changed_this_frame:
+                change_history.append(float(captured_ms))
+            change_history = change_history[-32:]
+            observed_ms = max(0.0, float(captured_ms) - first_seen_ms)
+            change_rate_hz = len(change_history) * 1000.0 / max(
+                500.0, observed_ms
+            )
             local_bbox = list(proposal["bbox"])
             region = {
                 "id": region_id,
@@ -441,7 +468,14 @@ class VisualSceneTracker:
                 "last_changed_rev": last_changed_rev,
                 "stable_for_ms": round(region_stable_for_ms, 2),
                 "stable_since_ms": float(captured_ms) - region_stable_for_ms,
+                "samples": sample_count,
+                "change_count_recent": len(change_history),
+                "change_rate_hz": round(change_rate_hz, 4),
+                "observed_ms": round(observed_ms, 2),
                 "_signature": proposal["_signature"],
+                "_change_history": change_history,
+                "_sample_count": sample_count,
+                "_first_seen_ms": first_seen_ms,
             }
             regions.append(region)
 
@@ -564,6 +598,8 @@ class VisualWorld:
         self.config = {
             "interval_s": DEFAULT_INTERVAL_S,
             "idle_interval_s": DEFAULT_IDLE_INTERVAL_S,
+            "burst_interval_s": DEFAULT_BURST_INTERVAL_S,
+            "burst_duration_ms": DEFAULT_BURST_DURATION_MS,
             "analysis_width": DEFAULT_ANALYSIS_WIDTH,
             "stable_ms": DEFAULT_STABLE_MS,
             "history": DEFAULT_HISTORY,
@@ -593,6 +629,7 @@ class VisualWorld:
         self.last_capture_monotonic = None
         self.idle_streak = 0
         self.last_delay_s = float(self.config["interval_s"])
+        self._burst_until_monotonic = 0.0
         self.world_id = "visual-%d" % int(time.time() * 1000)
 
     def configure(self, config=None):
@@ -621,6 +658,20 @@ class VisualWorld:
                 raise ValueError(
                     "idle_interval_s must be between interval_s and %.1f" % MAX_IDLE_INTERVAL_S
                 )
+            burst_interval = float(updated["burst_interval_s"])
+            if "burst_interval_s" not in values:
+                burst_interval = min(burst_interval, interval)
+            if (
+                not math.isfinite(burst_interval)
+                or burst_interval < MIN_INTERVAL_S
+                or burst_interval > interval
+            ):
+                raise ValueError(
+                    "burst_interval_s must be between %.2f and interval_s"
+                    % MIN_INTERVAL_S
+                )
+            burst_duration = float(updated["burst_duration_ms"])
+            _require_number(burst_duration, "burst_duration_ms", 200, 10000)
             analysis_width = int(updated["analysis_width"])
             if analysis_width < 64 or analysis_width > 960:
                 raise ValueError("analysis_width must be between 64 and 960")
@@ -638,6 +689,8 @@ class VisualWorld:
             updated.update({
                 "interval_s": interval,
                 "idle_interval_s": idle_interval,
+                "burst_interval_s": burst_interval,
+                "burst_duration_ms": burst_duration,
                 "analysis_width": analysis_width,
                 "stable_ms": stable_ms,
                 "history": history,
@@ -647,6 +700,22 @@ class VisualWorld:
             self.config = updated
             self._reset_state_locked()
             return dict(self.config)
+
+    def trigger_burst(self, duration_ms=None):
+        with self.lock:
+            duration = float(
+                self.config["burst_duration_ms"]
+                if duration_ms is None
+                else duration_ms
+            )
+            if not math.isfinite(duration) or duration < 0 or duration > 10000:
+                raise ValueError("burst duration must be between 0 and 10000 ms")
+            self._burst_until_monotonic = max(
+                self._burst_until_monotonic,
+                self.monotonic() + duration / 1000.0,
+            )
+            self.idle_streak = 0
+            return self.status()
 
     def start(self):
         with self.lock:
@@ -734,6 +803,12 @@ class VisualWorld:
                 base, idle_interval, failures, streak, has_watchers, changed
             )
             with self.lock:
+                burst_active = self.monotonic() < self._burst_until_monotonic
+                if burst_active and not failures:
+                    delay = min(
+                        delay,
+                        float(self.config["burst_interval_s"]),
+                    )
                 self.last_delay_s = delay
             elapsed = self.monotonic() - started
             self.stop_event.wait(max(0.01, delay - elapsed))
@@ -1269,6 +1344,20 @@ class VisualWorld:
                     reasons.append("edge_dense")
                 if float(region.get("stable_for_ms", 0.0) or 0.0) >= float(self.config["stable_ms"]):
                     reasons.append("stable")
+                change_count = int(region.get("change_count_recent", 0) or 0)
+                change_rate = float(region.get("change_rate_hz", 0.0) or 0.0)
+                if change_count >= 2:
+                    priority += min(4.0, change_rate * 1.5)
+                    reasons.append("repeated_change")
+                sample_count = int(region.get("samples", 1) or 1)
+                confidence = min(
+                    1.0,
+                    0.30
+                    + min(0.30, sample_count * 0.06)
+                    + min(0.20, change_count * 0.04)
+                    + min(0.12, motion * 10.0)
+                    + min(0.08, edge_density * 0.5),
+                )
                 ranked.append({
                     "id": region.get("id"),
                     "bbox": copy.deepcopy(region.get("bbox")),
@@ -1276,6 +1365,11 @@ class VisualWorld:
                     "signals": copy.deepcopy(signals),
                     "annotation": copy.deepcopy(annotation) if annotation else None,
                     "stable_for_ms": region.get("stable_for_ms", 0.0),
+                    "samples": sample_count,
+                    "change_count_recent": change_count,
+                    "change_rate_hz": round(change_rate, 4),
+                    "observed_ms": region.get("observed_ms", 0.0),
+                    "confidence": round(confidence, 4),
                     "reasons": reasons,
                     "priority_score": round(priority, 4),
                 })
@@ -1284,8 +1378,9 @@ class VisualWorld:
                 "scene_rev": scene["rev"],
                 "stable": scene.get("stable"),
                 "stable_for_ms": scene.get("stable_for_ms", 0.0),
+                "window_ms": FOCUS_HISTORY_WINDOW_MS,
                 "focus_regions": ranked[:limit],
-                "selection_basis": "neutral_measurements_and_ai_annotations_only",
+                "selection_basis": "neutral_measurements_time_window_and_ai_annotations_only",
                 "memory_only": True,
             }
 
@@ -1742,6 +1837,17 @@ class VisualWorld:
                 "max_watchers": int(self.config["max_watchers"]),
                 "idle_streak": self.idle_streak,
                 "last_delay_s": round(float(self.last_delay_s), 3),
+                "burst_active": bool(
+                    self.monotonic() < self._burst_until_monotonic
+                ),
+                "burst_remaining_ms": round(
+                    max(
+                        0.0,
+                        self._burst_until_monotonic - self.monotonic(),
+                    )
+                    * 1000.0,
+                    2,
+                ),
                 "yield_count": self.yield_count,
                 "interactive_yield_enabled": self.should_yield is not None,
                 "config": dict(self.config),
