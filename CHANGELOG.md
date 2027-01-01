@@ -1,11 +1,73 @@
 # Changelog
 
+## 1.0.1 - 2027-01-01
+
+- Declared AI Desktop Agent under GPL-3.0-only with a root `LICENSE` and aligned
+  project notices; bundled dependencies retain their original licenses.
+- `desktop_sequence` now returns only a compact dispatch summary instead of per-action logs and accepts optional `pace_ms` (0..1000) for applications that drop rapid input. Normal and recorded drags now emit real absolute mouse-move events while the button is down, fixing short drags that previously left only a starting stroke.
+- `desktop_record` guidance now centers on retroactive capture: after a task is verified, sparse, non-contiguous meaningful `record_ids` can be selected from action history and combined into one reusable block. This can be especially useful for fragile pointer work, custom controls and repetitive batches.
+- `desktop_observe` now accepts `count` (1..8) and `interval_ms` (0..5000,
+  total series budget 30 seconds) for continuous monitoring across actions. For
+  `count>1`, the first frame is captured synchronously and returns `series_id`;
+  remaining frames capture on the separate background connection without
+  holding the input path. Later `desktop_observe(series_id)` calls collect the
+  ordered samples and image indices, supports closed-loop observe-act-collect-reassess
+  workflows, and keeps `count:1` backward compatible.
+- Draft monitoring now uses a 1 second general active interval and a 0.5 second interval while ChatGPT is foreground. Idle periods keep only the low-cost foreground-handle check.
+- The native MCP server follows Codex Prism's desktop-control access state while remaining registered. With the switch off, `tools/list` is empty, direct calls return `desktop_control_disabled`, and background observation stops; switching emits `notifications/tools/list_changed`.
+- MCP initialization and managed prompt guidance now distinguish actionable drafts from unfinished IME/composition fragments before consequential actions.
+- The Codex Prism lifecycle contract now describes separate Prism open/close and access enable/disable transitions instead of treating the switch as MCP registration lifecycle.
+
 ## 1.0.0 - 2026-12-31
 
+- The thinking stage no longer animates the cursor back to the agent window after
+  every action, and the matching cursor-restoration move in the execution stage
+  is removed. Foreground/window staging remains unchanged.
+- Draft monitoring now promotes the ChatGPT window to the active 0.5 second
+  cadence whenever it is foreground, including when the daemon is otherwise
+  idle. Idle mode performs no UIA sampling and only watches the foreground handle
+  cheaply so an external foreground switch wakes the monitor promptly.
+- Recorded workflow blocks now support semantic `bindings`: recorded text,
+  click/scroll counts, key combo, button and boolean fields can be exposed as
+  typed string/choice/number/boolean runtime parameters instead of only numeric
+  coordinate offsets. Forms, settings panels, selectors, batch operations and
+  canvas tools can be demonstrated once and reused with domain-named inputs;
+  speed is a replay property, not the purpose of recording.
+- Recorded blocks are temporarily session-scoped only: they are no longer
+  restored from or written to `runtime/motion_blocks.json`, and are cleared on
+  `desktop_release`, idle-session expiry or supersession. Any legacy persisted
+  block file is removed when the daemon starts.
+- Added in-memory action history with stable `action_record_id` values for every
+  real input, plus native `desktop_record` to select arbitrary record IDs or
+  ranges and compile them into reusable direct motion blocks with origin,
+  fixed offsets and numeric runtime parameters.
+- Recorded blocks bypass easing, 60Hz stepping, distance speed caps, default
+  duration and settle waits. They retain serialized input, draft interruption,
+  foreground/window/modal checks and bounded actions/points/time. Sensitive
+  `type` blocks stay in memory unless explicitly persisted.
+- Added native `desktop_skill` for authoring, listing and running the existing
+  bounded local visual skills. Runs default to the current session's target
+  binding and wait for a terminal result, making repeated drawing or control
+  workflows reusable instead of manually repeating every step.
+- `desktop_act` and `desktop_sequence` accept an optional `readback` region.
+  After input dispatch and a bounded UI settle delay, the same MCP result
+  returns a fresh high-resolution crop plus metadata, enabling closed-loop
+  slider, knob and keyboard-nudge workflows without a missed second observe.
+- Foreground modal dialogs owned by the bound target, or same-process
+  `popup_like` top-level windows, are now accepted as the input surface for
+  actions while coordinates remain relative to the original target window.
+  Results expose `input_routing`, `logical_target_hwnd` and
+  `input_surface_hwnd`; observations report `foreground_relation` and no
+  longer mask the related dialog as an occluder.
+- `desktop_observe` now adds `image_mode:"detail"` for fresh high-resolution
+  captures (2000px width, JPEG quality 85 by default). Per-call `max_width`,
+  `quality` and target-relative `region` let the model zoom into fine text
+  without rebinding or changing the session's background resolution, and
+  without polluting cached incremental revisions.
 - Draft monitoring now defaults to a 0.5 second active cadence and
-  `idle_interval:null`. With no active request, waiter, unacknowledged draft or
-  daemon work, the monitor blocks on its condition and performs no UIA polling
-  until activity wakes it.
+  `idle_interval:null`. When the target window is not foreground and there is no
+  active request, waiter, unacknowledged draft or daemon work, the monitor stops
+  UIA polling and only watches the foreground handle.
 - Added a unified session initializer behind native `desktop_session`: it accepts
   a HWND or unique title fragment without shell window discovery, repairs invalid
   layout, temporarily minimizes higher-Z blockers covering the target centre or
@@ -191,6 +253,19 @@
 
 ## 0.5.0 - 2026-12-30
 
+- Added long-running daemon guardrails: adaptive draft-monitor cadence (`0.10s` while work or an unacknowledged draft is active, `1.0s` when idle), eviction of ordinary finished jobs beyond the latest 500, a 64-job pending action limit, and a hard cap of 8 active watchers with a default 300-second TTL. External-interference jobs retain their before/after context screenshots until daemon restart as requested.
+- `status` now exposes `job_queue`, `job_retention`, `watcher_policy`, and `runtime` counters so resident-process growth and cleanup can be monitored without attaching a debugger. Watcher status also reports `ttl_s`, `remaining_ms`, and `stopped_reason`; expiration publishes `watch_expired` and returns `watcher_expired` to active waiters.
+- Draft monitor status now reports `active_interval`, `idle_interval`, `polling_mode`, and `current_interval`. Active RPCs, queued actions, live watchers, and `wait_draft` callers wake an idle monitor immediately and temporarily restore the fast polling cadence.
+- `batch` steps now accept declarative `expect` postconditions with equality shorthand and `$eq/$ne/$exists/$in/$contains/$gt/$gte/$lt/$lte` operators. Each step reports `confirmed`, `unverified`, or `failed` with bounded evidence previews; invalid assertions are rejected before any step runs, failed assertions follow `stop_on_error`, and the batch-level verification status is `confirmed` only when no step failed and the final executed step passed its declared postcondition.
+- `arrange_window` now restores maximized windows without activating them, verifies the observed final rectangle instead of reporting `SetWindowPos` success alone, and compares the real foreground handle before/after placement.
+- `snapshot(wait_ready:true)` now requires its candidate stable frame to remain quiet for `ready_quiet_ms` (default 250 ms), preventing a briefly stable old page from being reported as ready before navigation starts without a half-second delay.
+- `click` accepts `center_of:[left,top,right,bottom]` so button targets resolve from their geometric center instead of hand-estimated corners; results echo `center_resolution`.
+- `ui_tree` projects non-password editable values through UIA Property 30045, including `value`/`value_truncated` and value-aware query matching, so unsent composer drafts can be monitored as live steering hints when the user requests it.
+- Added a resident daemon `DraftMonitor` with persisted configuration, revisioned `priority:1000` draft events, `configure_draft_monitor`, `draft_status`, and condition-based `wait_draft`; the monitor survives daemon restarts and never reads password fields.
+- Draft monitoring now interrupts active work instead of only being checked between model turns: move, drag, scroll, per-character type, sleep, watcher waits, `snapshot wait_ready`, and batch steps stop promptly on an unacknowledged nonempty draft with a structured `draft_intervention` error. The default polling interval is reduced to 100 ms.
+- Standardized PowerShell Unicode calls on `agent_safe.py` with quote-free `key=value` tokens, avoiding both native-pipe code-page conversion and PowerShell 5 double-quote stripping without depending on `.ps1` execution policy. `agent.py --stdin` and `agent_safe.py` reject untrusted repeated `??` as possible pipe corruption; `agent.ps1` remains optional when script execution is allowed.
+- Split stage layout now sizes the agent window from the right-anchored target's observed left edge instead of assuming both windows receive exactly half the work area. Wider minimum-sized targets narrow the agent automatically, and both stage responses report `split_fit` with the measured overlap.
+
 - RPC `action`/`act` calls now receive a per-job automatic
   `execution_stage -> input -> thinking_stage` lifecycle. A failed/not-ready
   execution stage suppresses the input. Input batches with explicit
@@ -288,21 +363,6 @@
   interactive RPCs or queued/running actions need the daemon, and backs off
   geometrically on unchanged scenes up to `idle_interval_s`. Active watchers
   keep the base interval, and `events`/`visual_wait` retain background sampling.
-
-## Unreleased
-
-- Added long-running daemon guardrails: adaptive draft-monitor cadence (`0.10s` while work or an unacknowledged draft is active, `1.0s` when idle), eviction of ordinary finished jobs beyond the latest 500, a 64-job pending action limit, and a hard cap of 8 active watchers with a default 300-second TTL. External-interference jobs retain their before/after context screenshots until daemon restart as requested.
-- `status` now exposes `job_queue`, `job_retention`, `watcher_policy`, and `runtime` counters so resident-process growth and cleanup can be monitored without attaching a debugger. Watcher status also reports `ttl_s`, `remaining_ms`, and `stopped_reason`; expiration publishes `watch_expired` and returns `watcher_expired` to active waiters.
-- Draft monitor status now reports `active_interval`, `idle_interval`, `polling_mode`, and `current_interval`. Active RPCs, queued actions, live watchers, and `wait_draft` callers wake an idle monitor immediately and temporarily restore the fast polling cadence.
-- `batch` steps now accept declarative `expect` postconditions with equality shorthand and `$eq/$ne/$exists/$in/$contains/$gt/$gte/$lt/$lte` operators. Each step reports `confirmed`, `unverified`, or `failed` with bounded evidence previews; invalid assertions are rejected before any step runs, failed assertions follow `stop_on_error`, and the batch-level verification status is `confirmed` only when no step failed and the final executed step passed its declared postcondition.
-- `arrange_window` now restores maximized windows without activating them, verifies the observed final rectangle instead of reporting `SetWindowPos` success alone, and compares the real foreground handle before/after placement.
-- `snapshot(wait_ready:true)` now requires its candidate stable frame to remain quiet for `ready_quiet_ms` (default 250 ms), preventing a briefly stable old page from being reported as ready before navigation starts without a half-second delay.
-- `click` accepts `center_of:[left,top,right,bottom]` so button targets resolve from their geometric center instead of hand-estimated corners; results echo `center_resolution`.
-- `ui_tree` projects non-password editable values through UIA Property 30045, including `value`/`value_truncated` and value-aware query matching, so unsent composer drafts can be monitored as live steering hints when the user requests it.
-- Added a resident daemon `DraftMonitor` with persisted configuration, revisioned `priority:1000` draft events, `configure_draft_monitor`, `draft_status`, and condition-based `wait_draft`; the monitor survives daemon restarts and never reads password fields.
-- Draft monitoring now interrupts active work instead of only being checked between model turns: move, drag, scroll, per-character type, sleep, watcher waits, `snapshot wait_ready`, and batch steps stop promptly on an unacknowledged nonempty draft with a structured `draft_intervention` error. The default polling interval is reduced to 100 ms.
-- Standardized PowerShell Unicode calls on `agent_safe.py` with quote-free `key=value` tokens, avoiding both native-pipe code-page conversion and PowerShell 5 double-quote stripping without depending on `.ps1` execution policy. `agent.py --stdin` and `agent_safe.py` reject untrusted repeated `??` as possible pipe corruption; `agent.ps1` remains optional when script execution is allowed.
-- Split stage layout now sizes the agent window from the right-anchored target's observed left edge instead of assuming both windows receive exactly half the work area. Wider minimum-sized targets narrow the agent automatically, and both stage responses report `split_fit` with the measured overlap.
 
 ## 0.3.0 - 2026-12-30
 
