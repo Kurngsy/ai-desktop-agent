@@ -38,6 +38,8 @@ class ReleaseHygieneTests(unittest.TestCase):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         manual = (ROOT / "AI_USAGE.md").read_text(encoding="utf-8")
         self.assertIn("[AI_USAGE.md](AI_USAGE.md)", readme)
+        self.assertIn("[INSTALL_PROMPT.md](INSTALL_PROMPT.md)", readme)
+        self.assertTrue((ROOT / "INSTALL_PROMPT.md").is_file())
         self.assertIn("阅读与冲突处理", manual)
         self.assertIn("Windows 本机 OCR", manual)
         self.assertNotIn("没有内置 OCR", manual)

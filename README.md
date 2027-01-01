@@ -6,6 +6,10 @@
 - 给集成与维护者：本文件提供安装、架构、安全边界和测试入口。
 - 版本变化：[CHANGELOG.md](CHANGELOG.md)；第三方组件许可证：[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
+## 一键安装提示
+
+复制 [INSTALL_PROMPT.md](INSTALL_PROMPT.md) 的完整内容给 Codex 或其他能够执行本机命令的 AI 助手，它会检查 Windows x64 + Python 3.8 环境、获取仓库、运行测试并启动 daemon。
+
 ## 能力
 
 - 内存内 DXGI 截图与 JPEG/PNG 编码，不主动写截图文件。
