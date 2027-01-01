@@ -302,7 +302,7 @@ BASE.user32.SetWindowPlacement.restype = wintypes.BOOL
 
 DEFAULT_PORT = 17832
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 MAX_RETAINED_FINISHED_JOBS = 500
 MAX_PENDING_JOBS = 64
 MAX_ACTIVE_WATCHERS = 8
@@ -5211,6 +5211,22 @@ class AgentDaemon:
             }
         return bool(placed), [int(x), int(y), int(x) + int(width), int(y) + int(height)], split_fit
 
+    def _release_window_topmost(self, hwnd):
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
+        SWP_NOACTIVATE = 0x0010
+        return bool(
+            BASE.user32.SetWindowPos(
+                int(hwnd),
+                -2,  # HWND_NOTOPMOST
+                0,
+                0,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+            )
+        )
+
     def _reconcile_split_placement(
         self, agent_hwnd, insert_after_hwnd, config, mode, target_hwnd,
         placed, planned_rect, split_fit,
@@ -5336,11 +5352,16 @@ class AgentDaemon:
                 current_target if current_mode == "fullscreen" else None
             ),
         )
-        if selection is None:
+        if selection is None or selection.get("mode") == "yield":
             return {
                 "configured": True,
                 "changed": False,
-                "reason": "no_right_anchored_window",
+                "reason": (
+                    selection.get("reason")
+                    if selection is not None
+                    else "no_followable_window"
+                ),
+                "selection": selection,
             }
         target = selection["window"]
         target_hwnd = int(target["hwnd"])
@@ -5349,7 +5370,9 @@ class AgentDaemon:
             self.stage_config["agent_hwnd"] = agent_hwnd
             self.stage_config["target_hwnd"] = target_hwnd
             if selection["mode"] == "split":
-                self.stage_config["preferred_layout"] = "right_half"
+                self.stage_config["preferred_layout"] = selection.get(
+                    "target_layout", "right_half"
+                )
             changed = previous != target_hwnd
             if changed:
                 self._stage_target_attempted = True
@@ -6649,12 +6672,13 @@ class AgentDaemon:
                     "at least 99.9% workspace coverage"
                 ),
                 "right_workspace_following": (
-                    "optional resident follower reads the topmost right-anchored "
-                    "application's own width and resizes only the agent to its left "
-                    "complement after a stable debounce; the right app is never resized. "
-                    "A foreground fullscreen app switches the agent to the configured "
-                    "bottom-left topmost no-activate small window and exiting fullscreen "
-                    "restores split"
+                    "optional resident follower reads the topmost full-height "
+                    "left- or right-anchored application and resizes only the agent "
+                    "to the opposite complement after a stable debounce; the target "
+                    "app is never resized. A foreground fullscreen app switches the "
+                    "agent to the configured bottom-left topmost no-activate small "
+                    "window. When both halves are externally occupied or no target "
+                    "remains after fullscreen, the follower yields and clears topmost"
                 ),
                 "desktop_scope": "primary DXGI output only",
                 "semantic_confirmation": (

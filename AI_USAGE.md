@@ -1,4 +1,4 @@
-# AI Desktop Agent 1.0.1 操作手册
+# AI Desktop Agent 1.0.2 操作手册
 
 本文件是执行桌面任务的 AI 使用的操作契约，不注册为 Codex 用户 skill。目标是让模型用少量观察和动作可靠完成 Windows 界面任务，并区分“输入已派发”和“目标已实现”。
 
@@ -68,13 +68,13 @@ snapshot wait_ready   # 转场后的最终画面
 独立文件/计数/标题读回
 ```
 
-长期使用时启动 `configure_workspace_follower`，之后切换右侧应用不需要每轮手写窗口排布。
+长期使用时启动 `configure_workspace_follower`，之后切换左/右半屏应用不需要每轮手写窗口排布。
 
 常规入口保持简单：`snapshot` 直接提供并发观察包，原生 UIA 和本地 OCR 可用时自动附带；`action`/`batch` 返回同任务动作后观察和分段耗时。AI 不需要为了普通读回再调用 `ui_tree`、OCR 或额外快照。
 
 ## 3.1 默认 Visual Autopilot
 
-0.9.0 起低开销视觉自动服务默认允许启用，但**不会仅因 daemon 启动就开始抓屏**。只有 `workspace_follower` 已显式配置并稳定选中右侧窗口，或当前 `snapshot`/动作请求明确指定了目标窗口，daemon 才会绑定视觉世界。默认 `interval_s:0.5`、`idle_interval_s:2.0`、`analysis_width:256`、`history:120`。目标切换时自动重绑；进入全屏小窗覆盖模式时自动暂停；手工调用 `visual_start` 后由手工世界接管，Autopilot 不会覆盖。`status.visual_autopilot` 会同时给出 `enabled`、`owner`、`bound_target_hwnd` 和 `world_running`，不会把“允许启用”误报成“正在抓屏”。
+0.9.0 起低开销视觉自动服务默认允许启用，但**不会仅因 daemon 启动就开始抓屏**。只有 `workspace_follower` 已显式配置并稳定选中半屏窗口，或当前 `snapshot`/动作请求明确指定了目标窗口，daemon 才会绑定视觉世界。默认 `interval_s:0.5`、`idle_interval_s:2.0`、`analysis_width:256`、`history:120`。目标切换时自动重绑；进入全屏小窗覆盖模式或跟随器让位时自动暂停；手工调用 `visual_start` 后由手工世界接管，Autopilot 不会覆盖。`status.visual_autopilot` 会同时给出 `enabled`、`owner`、`bound_target_hwnd` 和 `world_running`，不会把“允许启用”误报成“正在抓屏”。
 
 常规 AI 无需显式调用任何 `visual_*`：
 
@@ -168,7 +168,7 @@ split 几何失败时，execution 不发送输入；thinking 返回 `geometry_fa
 
 ## 5. 常驻窗口跟随器
 
-右侧应用会切换或改变宽度时：
+左/右半屏应用会切换或改变宽度时：
 
 ```json
 {
@@ -183,9 +183,10 @@ split 几何失败时，execution 不发送输入；thinking 返回 `geometry_fa
 
 split 跟随规则：
 
-- 按 Z 序选择最上方的右侧贴边应用；只读取它的实际矩形，**绝不调整右侧应用宽度**。
-- 候选和矩形稳定 `stable_polls` 次后，只把代理调整为左侧补集。
-- 右侧应用换人或自身宽度变化都会触发重新计算。例：右侧 1483px → ChatGPT 1077px；切到 1280px 应用 → ChatGPT 自动扩到 1280px。
+- 按 Z 序识别占满工作区高度的左贴边和右贴边应用；只读取它们的实际矩形，**绝不调整目标应用宽度**。
+- 只有一侧被外部应用占用时，代理占另一侧的完整补集：右侧应用 1350px 时 ChatGPT 为左侧 1210px；左侧应用 1280px 时 ChatGPT 为右侧 1280px。
+- 两侧同时被非代理窗口占用时进入 `mode:"yield"`：不覆盖任何一侧，清除代理的 `HWND_TOPMOST`，返回 `status:"yielded"`、`reason:"both_halves_occupied"` 和 `occupied_windows`。占用解除后恢复 split。
+- 候选和矩形稳定 `stable_polls` 次后才提交新布局；目标换边、换人或自身宽度变化都会触发重新计算，并同步更新 `preferred_layout`。
 - 每次应用都验证完整分区；代理自身最小宽度导致无法铺满时报告 `geometry_failed`，不会假报成功。
 
 全屏规则：
@@ -194,7 +195,7 @@ split 跟随规则：
 - 代理窗口按 stage 配置中小窗尺寸放到左下角；默认 `610×750`，在该工作区为 `[0,630,610,1380]`。
 - 使用 `HWND_TOPMOST + SWP_NOACTIVATE`，返回 `display_mode:"topmost_no_activate"`；放置期间不抢全屏应用前台。
 - 如果用户之后主动点击小窗，跟随器不会反复把焦点抢回全屏应用，也不会因此错误退出全屏模式。
-- 全屏目标关闭或退出全屏后，跟随器清除 topmost 并恢复与当前右侧应用的无缝 split。
+- 全屏目标关闭、变为不可跟随布局或退出全屏后，跟随器不再停留在旧全屏状态；目标变为左半屏时把 ChatGPT 放到右补集，两侧都被占用或没有可跟随目标时进入 yield 并清除 topmost。
 - `execution_stage` / `thinking_stage` 开始前会同步当前跟随目标，避免动作赶在后台稳定周期前。
 
 ## 6. 观察

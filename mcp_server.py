@@ -22,7 +22,7 @@ from desktop_agent.mcp_session import DesktopMCPSession  # noqa: E402
 
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_VERSION = "1.0.1"
+SERVER_VERSION = "1.0.2"
 DEFAULT_ACCESS_FILE = Path.home() / ".codex-prism" / "desktop-control-access.json"
 
 

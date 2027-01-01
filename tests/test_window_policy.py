@@ -191,6 +191,61 @@ class WindowPolicyGeometryTests(unittest.TestCase):
         self.assertEqual(selected["mode"], "fullscreen")
         self.assertEqual(selected["reason"], "retained_fullscreen_target")
 
+    def test_follow_mode_gives_agent_the_complement_of_a_left_half_window(self):
+        windows = [
+            {"hwnd": 10, "title": "Agent", "rect": [0, 630, 610, 1380]},
+            {"hwnd": 30, "title": "Left App", "rect": [0, 0, 1280, 1380]},
+        ]
+        selected = window_policy.select_follow_workspace_mode(
+            windows,
+            self.work,
+            foreground_hwnd=30,
+            agent_hwnd=10,
+        )
+        self.assertEqual(selected["mode"], "split")
+        self.assertEqual(selected["window"]["hwnd"], 30)
+        self.assertEqual(selected["target_layout"], "left_half")
+        self.assertEqual(selected["agent_layout"], "right_half")
+        self.assertEqual(
+            selected["agent_complement_rect"], [1280, 0, 2560, 1380]
+        )
+
+    def test_follow_mode_yields_when_two_external_windows_own_both_halves(self):
+        windows = [
+            {"hwnd": 30, "title": "Left App", "rect": [0, 0, 1280, 1380]},
+            {"hwnd": 20, "title": "Right App", "rect": [1280, 0, 2560, 1380]},
+        ]
+        selected = window_policy.select_follow_workspace_mode(
+            windows,
+            self.work,
+            foreground_hwnd=30,
+            agent_hwnd=10,
+        )
+        self.assertEqual(selected["mode"], "yield")
+        self.assertEqual(selected["reason"], "both_halves_occupied")
+        self.assertEqual(selected["window"]["hwnd"], 30)
+        self.assertEqual(
+            {item["hwnd"] for item in selected["occupied_windows"]},
+            {20, 30},
+        )
+
+    def test_follow_mode_replaces_a_fullscreen_target_snapped_to_left_half(self):
+        windows = [
+            {"hwnd": 10, "title": "Agent", "rect": [0, 630, 610, 1380]},
+            {"hwnd": 40, "title": "Former Fullscreen", "rect": [0, 0, 1280, 1380]},
+        ]
+        selected = window_policy.select_follow_workspace_mode(
+            windows,
+            self.work,
+            foreground_hwnd=40,
+            agent_hwnd=10,
+            keep_fullscreen=True,
+            fullscreen_hwnd=40,
+        )
+        self.assertEqual(selected["mode"], "split")
+        self.assertEqual(selected["window"]["hwnd"], 40)
+        self.assertEqual(selected["target_layout"], "left_half")
+
 
 if __name__ == "__main__":
     unittest.main()

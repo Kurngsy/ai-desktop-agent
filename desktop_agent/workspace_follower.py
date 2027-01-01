@@ -107,7 +107,10 @@ class WorkspaceFollower:
             config = dict(self.daemon.stage_config)
             config["agent_hwnd"] = int(agent["hwnd"])
             config["target_hwnd"] = target_hwnd
-            config["preferred_layout"] = "right_half"
+            target_layout = selection.get("target_layout", "right_half")
+            if target_layout not in ("left_half", "right_half"):
+                target_layout = "right_half"
+            config["preferred_layout"] = target_layout
             config["follow_right_half"] = True
             self.daemon.stage_config = config
             self.daemon._stage_target_attempted = True
@@ -122,6 +125,64 @@ class WorkspaceFollower:
                 self.daemon.stage_resume_cursor = None
                 self.daemon.stage_cursor_at_agent = False
         return stage_config, True, True, previous_mode
+
+    def _commit_yield(
+        self,
+        signature,
+        agent,
+        selection,
+        work_area,
+        foreground_hwnd,
+    ):
+        if signature == self.pending_signature:
+            self.pending_polls += 1
+        else:
+            self.pending_signature = signature
+            self.pending_polls = 1
+        reason = selection.get("reason", "follow_yield")
+        if self.pending_polls < self.stable_polls:
+            self.last_result = {
+                "status": "candidate_stabilizing",
+                "mode": "yield",
+                "reason": reason,
+                "stable_polls": self.pending_polls,
+                "required_polls": self.stable_polls,
+            }
+            return
+        if self.current_mode == "yield" and self.current_signature == signature:
+            return
+        agent_hwnd = int(agent["hwnd"])
+        released = bool(self.daemon._release_window_topmost(agent_hwnd))
+        if released:
+            time.sleep(0.05)
+        agent_after = self.daemon.describe_window(agent_hwnd)
+        self.current_target = None
+        self.current_mode = "yield"
+        self.current_signature = signature
+        self.revision += 1
+        with self.daemon.stage_lock:
+            config = dict(self.daemon.stage_config)
+            config["agent_hwnd"] = agent_hwnd
+            config["follow_right_half"] = False
+            self.daemon.stage_config = config
+            self.daemon.stage_mode = None
+            self.daemon.stage_resume_cursor = None
+            self.daemon.stage_cursor_at_agent = False
+        result = {
+            "status": "yielded",
+            "mode": "yield",
+            "reason": reason,
+            "revision": self.revision,
+            "agent_hwnd": agent_hwnd,
+            "agent_rect_before": agent.get("rect"),
+            "agent_rect_after": agent_after.get("rect"),
+            "topmost_released": released,
+            "occupied_windows": list(selection.get("occupied_windows") or []),
+            "foreground_hwnd": int(foreground_hwnd or 0),
+            "work_area": list(work_area),
+            "stable_polls": self.pending_polls,
+        }
+        self._publish_result(result, True)
 
     @staticmethod
     def _rect_close(actual, planned, tolerance=3):
@@ -173,14 +234,26 @@ class WorkspaceFollower:
             ),
         )
         if selection is None:
-            self.pending_signature = None
-            self.pending_polls = 0
-            self.last_result = {
-                "status": "no_followable_window",
-                "work_area": work_area,
-                "agent_hwnd": agent_hwnd,
-                "foreground_hwnd": foreground_hwnd,
+            selection = {
+                "mode": "yield",
+                "reason": "no_followable_window",
+                "occupied_windows": [],
             }
+        if selection.get("mode") == "yield":
+            occupied = tuple(
+                (
+                    int(item.get("hwnd", 0) or 0),
+                    tuple(int(v) for v in (item.get("rect") or [])),
+                )
+                for item in (selection.get("occupied_windows") or [])
+            )
+            self._commit_yield(
+                ("yield", selection.get("reason"), occupied),
+                agent,
+                selection,
+                work_area,
+                foreground_hwnd,
+            )
             return
         target = selection["window"]
         mode = selection["mode"]

@@ -241,15 +241,18 @@ def safe_caption_focus_points(rect):
     return unique
 
 
-def select_right_workspace_window(
+def _select_anchored_workspace_window(
     windows,
     work_area,
+    side,
     agent_hwnd=None,
     edge_tolerance=40,
     min_agent_width=200,
     min_height_ratio=0.80,
 ):
-    """Pick the topmost right-anchored app whose left complement fits the agent."""
+    """Pick the topmost edge-anchored app whose opposite half fits the agent."""
+    if side not in ("left", "right"):
+        raise ValueError("side must be left or right")
     if not rect_is_valid(work_area):
         return None
     wa_left, wa_top, wa_right, wa_bottom = [int(v) for v in work_area]
@@ -266,35 +269,86 @@ def select_right_workspace_window(
         if not hwnd or hwnd == excluded or not rect_is_valid(rect):
             continue
         left, top, right, bottom = rect
-        complement_width = left - wa_left
-        if abs(right - wa_right) > tolerance:
-            continue
-        if complement_width < int(min_agent_width):
-            continue
         if top > wa_top + tolerance or bottom < wa_bottom - tolerance:
+            continue
+        if side == "right":
+            if abs(right - wa_right) > tolerance:
+                continue
+            complement_width = left - wa_left
+            complement_rect = [wa_left, wa_top, left, wa_bottom]
+            anchor_delta = right - wa_right
+        else:
+            if abs(left - wa_left) > tolerance:
+                continue
+            complement_width = wa_right - right
+            complement_rect = [right, wa_top, wa_right, wa_bottom]
+            anchor_delta = left - wa_left
+        if complement_width < int(min_agent_width):
             continue
         height_ratio = float(bottom - top) / float(work_height)
         if height_ratio < float(min_height_ratio):
             continue
         width_ratio = float(right - left) / float(work_width)
+        anchor_key = (
+            "right_anchor_delta_px"
+            if side == "right"
+            else "left_anchor_delta_px"
+        )
         return {
             "window": dict(info),
             "z_index": index,
             "target_rect": rect,
-            "agent_complement_rect": [
-                wa_left,
-                wa_top,
-                left,
-                wa_bottom,
-            ],
+            "target_layout": side + "_half",
+            "agent_layout": ("left_half" if side == "right" else "right_half"),
+            "agent_complement_rect": complement_rect,
             "agent_width_px": int(complement_width),
             "target_width_px": int(right - left),
             "target_width_ratio": round(width_ratio, 4),
             "height_ratio": round(height_ratio, 4),
-            "right_anchor_delta_px": int(right - wa_right),
-            "reason": "topmost_right_anchored_window",
+            **{anchor_key: int(anchor_delta)},
+            "reason": "topmost_%s_anchored_window" % side,
         }
     return None
+
+
+def select_right_workspace_window(
+    windows,
+    work_area,
+    agent_hwnd=None,
+    edge_tolerance=40,
+    min_agent_width=200,
+    min_height_ratio=0.80,
+):
+    """Pick the topmost right-anchored app whose left complement fits the agent."""
+    return _select_anchored_workspace_window(
+        windows,
+        work_area,
+        "right",
+        agent_hwnd=agent_hwnd,
+        edge_tolerance=edge_tolerance,
+        min_agent_width=min_agent_width,
+        min_height_ratio=min_height_ratio,
+    )
+
+
+def select_left_workspace_window(
+    windows,
+    work_area,
+    agent_hwnd=None,
+    edge_tolerance=40,
+    min_agent_width=200,
+    min_height_ratio=0.80,
+):
+    """Pick the topmost left-anchored app whose right complement fits the agent."""
+    return _select_anchored_workspace_window(
+        windows,
+        work_area,
+        "left",
+        agent_hwnd=agent_hwnd,
+        edge_tolerance=edge_tolerance,
+        min_agent_width=min_agent_width,
+        min_height_ratio=min_height_ratio,
+    )
 
 
 def select_follow_workspace_mode(
@@ -351,13 +405,45 @@ def select_follow_workspace_mode(
         if retained is not None:
             retained["reason"] = "retained_fullscreen_target"
             return retained
-    selected = select_right_workspace_window(
+    right_selected = select_right_workspace_window(
         windows,
         work_area,
         agent_hwnd=agent_hwnd,
         edge_tolerance=edge_tolerance,
         min_agent_width=min_agent_width,
     )
+    left_selected = select_left_workspace_window(
+        windows,
+        work_area,
+        agent_hwnd=agent_hwnd,
+        edge_tolerance=edge_tolerance,
+        min_agent_width=min_agent_width,
+    )
+    if right_selected is not None and left_selected is not None:
+        occupied = [right_selected["window"], left_selected["window"]]
+        active = next(
+            (
+                item
+                for item in occupied
+                if int(item.get("hwnd", 0) or 0) == foreground_hwnd
+            ),
+            right_selected["window"],
+        )
+        return {
+            "mode": "yield",
+            "window": dict(active),
+            "target_rect": list(active.get("rect") or []),
+            "reason": "both_halves_occupied",
+            "occupied_windows": [
+                {
+                    "hwnd": int(item.get("hwnd", 0) or 0),
+                    "title": item.get("title"),
+                    "rect": list(item.get("rect") or []),
+                }
+                for item in occupied
+            ],
+        }
+    selected = right_selected if right_selected is not None else left_selected
     if selected is None:
         return None
     selected = dict(selected)

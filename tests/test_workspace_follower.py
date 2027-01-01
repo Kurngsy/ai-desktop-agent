@@ -235,6 +235,160 @@ class WorkspaceFollowerTests(unittest.TestCase):
             placement_calls[-1], ("split", False, 22)
         )
 
+    def test_fullscreen_target_snapped_left_moves_agent_to_right_complement(self):
+        self.follower.current_mode = "fullscreen"
+        self.follower.current_target = 44
+        self.agent["rect"] = [0, 630, 610, 1380]
+        self.target = {
+            "hwnd": 44,
+            "title": "Former Fullscreen",
+            "rect": [0, 0, 1280, 1380],
+        }
+        placement_calls = []
+
+        def place_agent(
+            agent_hwnd,
+            target_hwnd,
+            config,
+            mode,
+            target_rect=None,
+            preserve_zorder=False,
+        ):
+            placement_calls.append(
+                (mode, preserve_zorder, target_hwnd, list(target_rect or []))
+            )
+            self.agent["rect"] = [1280, 0, 2560, 1380]
+            return True, list(self.agent["rect"]), {"adaptive": True}
+
+        def describe(hwnd):
+            return dict(self.agent if int(hwnd) == 11 else self.target)
+
+        with mock.patch.object(
+            self.follower,
+            "_resolve_agent",
+            return_value=dict(self.agent),
+        ), mock.patch.object(
+            self.daemon,
+            "visible_window_infos",
+            side_effect=lambda: [dict(self.agent), dict(self.target)],
+        ), mock.patch.object(
+            self.daemon, "foreground_hwnd", return_value=44
+        ), mock.patch.object(
+            agent_daemon.BASE, "describe_window", side_effect=describe
+        ), mock.patch.object(
+            self.daemon, "_place_agent", side_effect=place_agent
+        ), mock.patch("desktop_agent.workspace_follower.time.sleep"):
+            self.follower._poll_locked()
+            self.follower._poll_locked()
+
+        self.assertEqual(
+            self.follower.last_result["status"], "applied"
+        )
+        self.assertEqual(self.follower.last_result["mode"], "split")
+        self.assertEqual(
+            self.follower.last_result["target_layout"]["kind"],
+            "left_half",
+        )
+        self.assertEqual(self.agent["rect"], [1280, 0, 2560, 1380])
+        self.assertEqual(
+            placement_calls,
+            [("split", False, 44, [0, 0, 1280, 1380])],
+        )
+        self.assertEqual(self.follower.current_mode, "split")
+        self.assertEqual(self.follower.current_target, 44)
+        self.assertEqual(
+            self.daemon.stage_config["preferred_layout"], "left_half"
+        )
+
+    def test_yields_and_releases_topmost_when_external_windows_occupy_both_halves(self):
+        self.follower.current_mode = "fullscreen"
+        self.follower.current_target = 22
+        self.agent["rect"] = [0, 630, 610, 1380]
+        left_window = {
+            "hwnd": 33,
+            "title": "Left Editor",
+            "rect": [0, 0, 1280, 1380],
+        }
+
+        def describe(hwnd):
+            if int(hwnd) == 11:
+                return dict(self.agent)
+            if int(hwnd) == 22:
+                return dict(self.target)
+            return dict(left_window)
+
+        with mock.patch.object(
+            self.follower,
+            "_resolve_agent",
+            return_value=dict(self.agent),
+        ), mock.patch.object(
+            self.daemon,
+            "visible_window_infos",
+            side_effect=lambda: [
+                dict(self.agent), dict(self.target), dict(left_window)
+            ],
+        ), mock.patch.object(
+            self.daemon, "foreground_hwnd", return_value=33
+        ), mock.patch.object(
+            agent_daemon.BASE, "describe_window", side_effect=describe
+        ), mock.patch.object(
+            self.daemon, "_release_window_topmost", return_value=True
+        ) as release_topmost, mock.patch(
+            "desktop_agent.workspace_follower.time.sleep"
+        ):
+            self.follower._poll_locked()
+            self.assertEqual(
+                self.follower.last_result["status"],
+                "candidate_stabilizing",
+            )
+            self.follower._poll_locked()
+            self.assertEqual(
+                self.follower.last_result["status"], "yielded"
+            )
+            self.follower._poll_locked()
+
+        self.assertEqual(self.follower.last_result["mode"], "yield")
+        self.assertEqual(
+            self.follower.last_result["reason"], "both_halves_occupied"
+        )
+        self.assertTrue(self.follower.last_result["topmost_released"])
+        release_topmost.assert_called_once_with(11)
+        self.assertEqual(self.agent["rect"], [0, 630, 610, 1380])
+        self.assertEqual(self.follower.current_mode, "yield")
+        self.assertIsNone(self.follower.current_target)
+        self.assertFalse(self.daemon.stage_config["follow_right_half"])
+
+    def test_fullscreen_target_closing_releases_topmost_as_a_yield(self):
+        self.follower.current_mode = "fullscreen"
+        self.follower.current_target = 44
+        self.agent["rect"] = [0, 630, 610, 1380]
+        with mock.patch.object(
+            self.follower,
+            "_resolve_agent",
+            return_value=dict(self.agent),
+        ), mock.patch.object(
+            self.daemon, "visible_window_infos", return_value=[]
+        ), mock.patch.object(
+            self.daemon, "foreground_hwnd", return_value=99
+        ), mock.patch.object(
+            self.daemon,
+            "_release_window_topmost",
+            return_value=True,
+        ) as release_topmost, mock.patch.object(
+            self.daemon,
+            "describe_window",
+            return_value=dict(self.agent),
+        ), mock.patch(
+            "desktop_agent.workspace_follower.time.sleep"
+        ):
+            self.follower._poll_locked()
+            self.follower._poll_locked()
+        self.assertEqual(self.follower.last_result["status"], "yielded")
+        self.assertEqual(
+            self.follower.last_result["reason"], "no_followable_window"
+        )
+        release_topmost.assert_called_once_with(11)
+
 
 class WorkspaceFollowerConfigurationTests(unittest.TestCase):
     def test_configuration_is_persisted_and_restored(self):
@@ -285,6 +439,88 @@ class WorkspaceFollowerConfigurationTests(unittest.TestCase):
                 self.assertIsNotNone(restarted.workspace_follower)
                 self.assertTrue(restarted.workspace_follower.started)
                 restarted.close()
+
+
+class StageFollowSyncTests(unittest.TestCase):
+    def setUp(self):
+        self.runtime = tempfile.TemporaryDirectory()
+        self.addCleanup(self.runtime.cleanup)
+        self.daemon = agent_daemon.AgentDaemon(
+            "127.0.0.1", 0, self.runtime.name
+        )
+        self.addCleanup(self.daemon.close)
+        self.daemon._work_area_bounds = lambda: list(WORK)
+        self.daemon.stage_config.update({
+            "agent_hwnd": 11,
+            "target_hwnd": 22,
+            "preferred_layout": "right_half",
+            "follow_right_half": True,
+        })
+        self.agent = {
+            "hwnd": 11,
+            "title": "ChatGPT",
+            "rect": [0, 630, 610, 1380],
+        }
+        self.right = {
+            "hwnd": 22,
+            "title": "Right App",
+            "rect": [1280, 0, 2560, 1380],
+        }
+        self.left = {
+            "hwnd": 33,
+            "title": "Left App",
+            "rect": [0, 0, 1280, 1380],
+        }
+
+    def test_stage_sync_follows_left_half_target_with_right_layout(self):
+        with mock.patch.object(
+            self.daemon, "workspace_follower_status",
+            return_value={
+                "running": True,
+                "current_mode": "split",
+                "current_target_hwnd": 22,
+            },
+        ), mock.patch.object(
+            self.daemon,
+            "visible_window_infos",
+            return_value=[dict(self.left)],
+        ), mock.patch.object(
+            self.daemon, "foreground_hwnd", return_value=33
+        ):
+            result = self.daemon._sync_followed_right_target(
+                agent=dict(self.agent)
+            )
+        self.assertEqual(result["mode"], "split")
+        self.assertEqual(result["target_hwnd"], 33)
+        self.assertEqual(
+            self.daemon.stage_config["preferred_layout"], "left_half"
+        )
+        self.assertEqual(
+            result["selection"]["agent_complement_rect"],
+            [1280, 0, 2560, 1380],
+        )
+
+    def test_stage_sync_reports_yield_when_both_halves_are_owned(self):
+        with mock.patch.object(
+            self.daemon, "workspace_follower_status",
+            return_value={
+                "running": True,
+                "current_mode": "fullscreen",
+                "current_target_hwnd": 22,
+            },
+        ), mock.patch.object(
+            self.daemon,
+            "visible_window_infos",
+            return_value=[dict(self.right), dict(self.left)],
+        ), mock.patch.object(
+            self.daemon, "foreground_hwnd", return_value=33
+        ):
+            result = self.daemon._sync_followed_right_target(
+                agent=dict(self.agent)
+            )
+        self.assertFalse(result["changed"])
+        self.assertEqual(result["reason"], "both_halves_occupied")
+        self.assertEqual(result["selection"]["mode"], "yield")
 
 
 if __name__ == "__main__":

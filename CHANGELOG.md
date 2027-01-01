@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.2 - 2027-01-01
+
+- Fixed the workspace follower when another application snaps to the left half. It now places ChatGPT in the right complement when only a left-half target is present, and removes `HWND_TOPMOST` when both halves are occupied by external windows.
+- Fullscreen targets that close or leave fullscreen for a non-followable layout now enter explicit `mode:"yield"` instead of leaving ChatGPT as a stale topmost overlay. Follower results and stage sync expose `yielded`, `no_followable_window`, `both_halves_occupied`, and the occupied windows.
+- Vertical split targets can now be on either side: the follower updates `preferred_layout` to `left_half` or `right_half` and places the agent in the measured opposite complement without resizing the target.
+
 ## 1.0.1 - 2027-01-01
 
 - Declared AI Desktop Agent under GPL-3.0-only with a root `LICENSE` and aligned

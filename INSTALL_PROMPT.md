@@ -17,7 +17,7 @@
 4. 在 ai-desktop-agent 目录验证：
    - 执行：python -B agent.py --version
    - 执行完整测试：python -B -m unittest discover -s tests -p "test_*.py"
-   - 确认输出版本为 1.0.1 且全部测试通过。
+   - 确认输出版本为 1.0.2 且全部测试通过。
 
 5. 启动并检查 daemon：
    - 执行：python -B agent.py start
