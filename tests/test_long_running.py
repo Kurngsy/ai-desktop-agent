@@ -34,21 +34,44 @@ class DraftAdaptiveIntervalTests(unittest.TestCase):
         monitor = agent_daemon.DraftMonitor(
             fake,
             {
-                "window_title_contains": "ChatGPT",
+                "window_hwnd": 198704,
                 "interval": 0.50,
             },
         )
-        self.assertEqual(monitor._poll_policy(), ("idle", None))
+        with mock.patch.object(
+            agent_daemon.BASE.user32, "GetForegroundWindow", return_value=1
+        ):
+            self.assertEqual(monitor._poll_policy(), ("idle", None))
 
-        monitor.current = {"value": "stop", "revision": 1}
-        monitor.revision = 1
-        self.assertEqual(monitor._poll_policy(), ("active", 0.50))
+            monitor.current = {"value": "stop", "revision": 1}
+            monitor.revision = 1
+            self.assertEqual(monitor._poll_policy(), ("active", 0.50))
 
-        monitor.acknowledge_current()
-        self.assertEqual(monitor._poll_policy(), ("idle", None))
+            monitor.acknowledge_current()
+            self.assertEqual(monitor._poll_policy(), ("idle", None))
 
-        fake.fast = True
-        self.assertEqual(monitor._poll_policy(), ("active", 0.50))
+            fake.fast = True
+            self.assertEqual(monitor._poll_policy(), ("active", 0.50))
+
+    def test_poll_policy_uses_active_cadence_when_target_is_foreground(self):
+        monitor = agent_daemon.DraftMonitor(
+            DraftPolicyFakeDaemon(),
+            {
+                "window_hwnd": 198704,
+                "interval": 1.0,
+                "foreground_interval": 0.50,
+            },
+        )
+        with mock.patch.object(
+            agent_daemon.BASE.user32, "GetForegroundWindow", return_value=198704
+        ):
+            self.assertEqual(monitor._poll_policy(), ("active", 0.50))
+            self.assertTrue(monitor.foreground_active)
+        with mock.patch.object(
+            agent_daemon.BASE.user32, "GetForegroundWindow", return_value=9
+        ):
+            self.assertEqual(monitor._poll_policy(), ("idle", None))
+            self.assertFalse(monitor.foreground_active)
 
     def test_idle_interval_cannot_be_shorter_than_active_interval(self):
         with self.assertRaises(ValueError):
@@ -97,12 +120,17 @@ class DraftAdaptiveIntervalTests(unittest.TestCase):
                 response = daemon.configure_draft_monitor({
                     "window_title_contains": "ChatGPT",
                 })
-                self.assertEqual(response["draft_monitor"]["config"]["interval"], 0.5)
+                self.assertEqual(response["draft_monitor"]["config"]["interval"], 1.0)
+                self.assertEqual(
+                    response["draft_monitor"]["config"]["foreground_interval"],
+                    0.5,
+                )
                 self.assertIsNone(response["draft_monitor"]["config"]["idle_interval"])
                 persisted = json.loads(
                     Path(runtime, "draft_monitor.json").read_text(encoding="utf-8")
                 )
-                self.assertEqual(persisted["interval"], 0.5)
+                self.assertEqual(persisted["interval"], 1.0)
+                self.assertEqual(persisted["foreground_interval"], 0.5)
                 self.assertIsNone(persisted["idle_interval"])
                 daemon.close()
 

@@ -19,10 +19,10 @@ DAEMON = APP_ROOT / "desktop_agent" / "daemon.py"
 RUNTIME_DIR = APP_ROOT / "runtime"
 TOKEN_FILE = RUNTIME_DIR / "token.txt"
 PID_FILE = RUNTIME_DIR / "daemon.pid"
-PYTHON = Path(r"F:\python38\python.exe")
-PYTHONW = Path(r"F:\python38\pythonw.exe")
+PYTHON = Path(os.environ.get("DESKTOP_AGENT_PYTHON") or sys.executable)
+PYTHONW = Path(os.environ.get("DESKTOP_AGENT_PYTHONW") or PYTHON.with_name("pythonw.exe"))
 DEFAULT_PORT = 17832
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 
 
 class ClientInputError(ValueError):
@@ -258,6 +258,8 @@ def main():
         print("         draft_status, acknowledge_draft, wait_draft, policy_status,")
         print("         window_status, prepare_window, focus_window,")
         print("         initialize_session, restore_session,")
+        print("         record_history, motion_record_create, motion_record_run,")
+        print("         motion_record_get, motion_record_list, motion_record_delete,")
         print("         configure_workspace_follower, workspace_follower_status,")
         print("         watch_start, watch_reference,")
         print("         watch_verify, watch_status, watch_stop, wait_watch, events, list_windows,")

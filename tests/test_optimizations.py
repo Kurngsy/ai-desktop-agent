@@ -525,13 +525,10 @@ class DaemonOptimizationTests(unittest.TestCase):
         rng = np.random.default_rng(41)
         old_page = rng.integers(0, 255, size=(60, 100, 3), dtype=np.uint8)
         new_page = rng.integers(0, 255, size=(60, 100, 3), dtype=np.uint8)
-        captures = [old_page, new_page, new_page.copy()]
-        capture_index = [0]
+        phase = ["old"]
 
         def capture(_region, _timeout=None, **kwargs):
-            index = min(capture_index[0], len(captures) - 1)
-            capture_index[0] += 1
-            return captures[index].copy()
+            return (old_page if phase[0] == "old" else new_page).copy()
 
         def encode(_frame, **_kwargs):
             return {
@@ -564,6 +561,7 @@ class DaemonOptimizationTests(unittest.TestCase):
             return_value={"primary_screen": {"width": 1920, "height": 1080}},
         ):
             first = self.daemon.snapshot({"window_hwnd": 22, "max_width": 100})
+            phase[0] = "new"
             second = self.daemon.snapshot({
                 "window_hwnd": 22,
                 "max_width": 100,

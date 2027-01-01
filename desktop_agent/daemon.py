@@ -20,6 +20,12 @@ import threading
 import time
 import traceback
 
+_BUNDLED_LIBS = Path(__file__).resolve().parent / "libs"
+if sys.version_info[:2] == (3, 8) and _BUNDLED_LIBS.is_dir():
+    _libs_text = str(_BUNDLED_LIBS)
+    if _libs_text not in sys.path:
+        sys.path.insert(0, _libs_text)
+
 import numpy as np
 from PIL import Image
 
@@ -60,6 +66,19 @@ try:
     from desktop_agent.visual_skills import VisualSkillManager
 except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
     from visual_skills import VisualSkillManager
+
+try:
+    from desktop_agent.motion_records import (
+        ActionHistory,
+        MotionBlockStore,
+        MAX_DIRECT_POINTS,
+    )
+except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
+    from motion_records import (
+        ActionHistory,
+        MotionBlockStore,
+        MAX_DIRECT_POINTS,
+    )
 
 try:
     from desktop_agent.visual_reflexes import VisualReflexManager
@@ -114,12 +133,14 @@ try:
     from desktop_agent.session_initialization import (
         SessionBlockerRegistry,
         foreground_allows_session_focus,
+        related_window_relation,
         select_session_blockers,
     )
 except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
     from session_initialization import (
         SessionBlockerRegistry,
         foreground_allows_session_focus,
+        related_window_relation,
         select_session_blockers,
     )
 
@@ -178,6 +199,7 @@ except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
 try:
     from desktop_agent.monitoring_config import (
         DEFAULT_DRAFT_ACTIVE_INTERVAL_S,
+        DEFAULT_DRAFT_FOREGROUND_INTERVAL_S,
         DEFAULT_DRAFT_IDLE_INTERVAL_S,
         DEFAULT_VISUAL_AUTOPILOT_CONFIG,
         MAX_DRAFT_IDLE_INTERVAL_S,
@@ -188,6 +210,7 @@ try:
 except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
     from monitoring_config import (
         DEFAULT_DRAFT_ACTIVE_INTERVAL_S,
+        DEFAULT_DRAFT_FOREGROUND_INTERVAL_S,
         DEFAULT_DRAFT_IDLE_INTERVAL_S,
         DEFAULT_VISUAL_AUTOPILOT_CONFIG,
         MAX_DRAFT_IDLE_INTERVAL_S,
@@ -279,7 +302,7 @@ BASE.user32.SetWindowPlacement.restype = wintypes.BOOL
 
 DEFAULT_PORT = 17832
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 MAX_RETAINED_FINISHED_JOBS = 500
 MAX_PENDING_JOBS = 64
 MAX_ACTIVE_WATCHERS = 8
@@ -546,7 +569,7 @@ def interruptible_sleep(seconds, interrupt_check=None, quantum=0.02):
 
 def instrumented_move_to(
     x, y, duration, settle_ms=80.0, deviation_tolerance=20.0, final_tolerance=8.0,
-    interrupt_check=None,
+    interrupt_check=None, emit_mouse_moves=False,
 ):
     """Move continuously while comparing observed cursor positions to the planned path."""
     if interrupt_check is not None:
@@ -581,7 +604,9 @@ def instrumented_move_to(
         eased = t * t * (3.0 - 2.0 * t)
         planned_x = int(round(start_x + (target_x - start_x) * eased))
         planned_y = int(round(start_y + (target_y - start_y) * eased))
-        if not BASE.user32.SetCursorPos(planned_x, planned_y):
+        if emit_mouse_moves:
+            BASE.move_pointer_absolute(planned_x, planned_y)
+        elif not BASE.user32.SetCursorPos(planned_x, planned_y):
             raise OSError("SetCursorPos failed during instrumented movement")
         expected_previous = (planned_x, planned_y)
         if index < steps and interval > 0:
@@ -691,6 +716,7 @@ def interruptible_drag(x1, y1, x2, y2, duration=0.6, button="left", interrupt_ch
             x2, y2, duration,
             settle_ms=40.0,
             interrupt_check=interrupt_check,
+            emit_mouse_moves=True,
         )
         interruptible_sleep(0.04, interrupt_check)
     finally:
@@ -813,6 +839,13 @@ class AgentDaemon:
         self.next_job_id = 1
         self.jobs_evicted = 0
         self.action_lock = threading.Lock()
+        self.action_history = ActionHistory()
+        legacy_motion_blocks = self.runtime_dir / "motion_blocks.json"
+        try:
+            legacy_motion_blocks.unlink()
+        except OSError:
+            pass
+        self.motion_block_store = MotionBlockStore()
         self._execution_context = threading.local()
         self.watchers_lock = threading.RLock()
         self.watchers = {}
@@ -1645,6 +1678,10 @@ class AgentDaemon:
                 "window_hwnd": existing.get("window_hwnd"),
                 "window_title_contains": existing.get("window_title_contains"),
                 "interval": existing.get("interval", DEFAULT_DRAFT_ACTIVE_INTERVAL_S),
+                "foreground_interval": existing.get(
+                    "foreground_interval",
+                    DEFAULT_DRAFT_FOREGROUND_INTERVAL_S,
+                ),
                 "idle_interval": existing.get(
                     "idle_interval",
                     DEFAULT_DRAFT_IDLE_INTERVAL_S,
@@ -1660,8 +1697,11 @@ class AgentDaemon:
                 if "idle_interval" not in params and config.get("idle_interval") is not None:
                     config["idle_interval"] = max(
                         float(config["interval"]),
+                        float(config.get("foreground_interval", DEFAULT_DRAFT_FOREGROUND_INTERVAL_S)),
                         float(config["idle_interval"]),
                     )
+            if "foreground_interval" in params:
+                config["foreground_interval"] = float(params["foreground_interval"])
             if "idle_interval" in params:
                 raw_idle = params["idle_interval"]
                 config["idle_interval"] = (
@@ -2075,8 +2115,31 @@ class AgentDaemon:
             topmost_hwnd = 0
         if target is not None:
             target_hwnd = int(target.get("hwnd", 0) or 0)
-            target_foreground = bool(foreground_hwnd and foreground_hwnd == target_hwnd)
-            topmost_at_centre = bool(topmost_hwnd and topmost_hwnd == target_hwnd)
+            target_foreground = bool(
+                foreground_hwnd
+                and (
+                    foreground_hwnd == target_hwnd
+                    or related_window_relation(
+                        target,
+                        foreground,
+                        describe_window=BASE.describe_window,
+                    )
+                )
+            )
+            topmost_info = (
+                BASE.describe_window(topmost_hwnd) if topmost_hwnd else None
+            )
+            topmost_at_centre = bool(
+                topmost_hwnd
+                and (
+                    topmost_hwnd == target_hwnd
+                    or related_window_relation(
+                        target,
+                        topmost_info,
+                        describe_window=BASE.describe_window,
+                    )
+                )
+            )
         else:
             target_hwnd = 0
             target_foreground = bool(foreground_hwnd)
@@ -2420,6 +2483,345 @@ class AgentDaemon:
                 "receipt": self.visual_skill_manager.receipts(str(run_id)),
             }
         return {"ok": True, "receipts": self.visual_skill_manager.receipts()}
+
+    def record_history(self, params=None):
+        params = params or {}
+        return self.action_history.history(int(params.get("limit", 50)))
+
+    def motion_record_create(self, params):
+        params = params or {}
+        selected = self.action_history.select(
+            record_ids=params.get("record_ids"),
+            start_record_id=params.get("start_record_id"),
+            end_record_id=params.get("end_record_id"),
+        )
+        block = self.motion_block_store.create(params, selected)
+        return {"ok": True, "block": block}
+
+    def motion_record_get(self, params):
+        return self.motion_block_store.get((params or {}).get("name"))
+
+    def motion_record_list(self, params=None):
+        return self.motion_block_store.list()
+
+    def motion_record_delete(self, params):
+        return self.motion_block_store.delete((params or {}).get("name"))
+
+    @staticmethod
+    def _recorded_point_count(actions):
+        points = 0
+        for action in actions:
+            op = action["op"]
+            params = action["params"]
+            if op in ("move", "click") and params.get("x") is not None:
+                points += 1
+            elif op == "drag" and params.get("x1") is not None and params.get("x2") is not None:
+                distance = max(
+                    abs(float(params["x2"]) - float(params["x1"])),
+                    abs(float(params["y2"]) - float(params["y1"])),
+                )
+                points += max(2, min(2048, int(math.ceil(distance / 4.0)) + 1))
+        return points
+
+    @staticmethod
+    def _validate_recorded_point(x, y):
+        screen_w = max(1, int(BASE.user32.GetSystemMetrics(0)))
+        screen_h = max(1, int(BASE.user32.GetSystemMetrics(1)))
+        px, py = int(round(float(x))), int(round(float(y)))
+        if px < 0 or py < 0 or px >= screen_w or py >= screen_h:
+            raise AgentRequestError(
+                "recorded motion coordinate lies outside the primary screen",
+                kind="recorded_coordinate_out_of_bounds",
+                details={"x": px, "y": py, "screen": [screen_w, screen_h]},
+            )
+        return px, py
+
+    def _move_recorded_point(self, x, y, emit_mouse_move=False):
+        px, py = self._validate_recorded_point(x, y)
+        if emit_mouse_move:
+            BASE.move_pointer_absolute(px, py)
+        elif not BASE.user32.SetCursorPos(px, py):
+            raise OSError("SetCursorPos failed during recorded motion")
+        return px, py
+
+    def _run_direct_motion_action(
+        self, action, *, pace_ms, batch_points, point_state,
+        started_monotonic, max_duration_s, draft_check,
+    ):
+        op = action["op"]
+        params = action["params"]
+        if op == "move":
+            if params.get("x") is None:
+                raise ValueError("recorded move action requires coordinates")
+            point_state["used"] += 1
+            px, py = self._move_recorded_point(params["x"], params["y"])
+            return {"ok": True, "x": px, "y": py}
+        if op == "click":
+            if params.get("x") is not None:
+                point_state["used"] += 1
+                self._move_recorded_point(params["x"], params["y"])
+            button = str(params.get("button", "left")).lower()
+            if button not in BASE.BUTTON_FLAGS:
+                raise ValueError("recorded click has invalid button")
+            down, up = BASE.BUTTON_FLAGS[button]
+            count = int(params.get("count", 1))
+            for _index in range(count):
+                draft_check()
+                BASE.mouse_event(down)
+                BASE.mouse_event(up)
+            return {"ok": True, "clicked": button, "count": count}
+        if op == "drag":
+            x1, y1 = float(params["x1"]), float(params["y1"])
+            x2, y2 = float(params["x2"]), float(params["y2"])
+            button = str(params.get("button", "left")).lower()
+            if button not in BASE.BUTTON_FLAGS:
+                raise ValueError("recorded drag has invalid button")
+            down, up = BASE.BUTTON_FLAGS[button]
+            distance = max(abs(x2 - x1), abs(y2 - y1))
+            count = max(2, min(2048, int(math.ceil(distance / 4.0)) + 1))
+            if point_state["used"] + count > point_state["limit"]:
+                raise AgentRequestError(
+                    "recorded motion exceeds direct point budget",
+                    kind="recorded_motion_point_limit",
+                    details={"limit": point_state["limit"]},
+                )
+            point_state["used"] += count
+            self._move_recorded_point(x1, y1)
+            BASE.mouse_event(down)
+            try:
+                for index in range(2, count + 1):
+                    draft_check()
+                    if time.monotonic() - started_monotonic > max_duration_s:
+                        raise AgentRequestError(
+                            "recorded motion exceeded maximum duration",
+                            kind="recorded_motion_timeout",
+                            details={"max_duration_s": max_duration_s},
+                        )
+                    t = index / float(count)
+                    self._move_recorded_point(
+                        x1 + (x2 - x1) * t,
+                        y1 + (y2 - y1) * t,
+                        emit_mouse_move=True,
+                    )
+                    if pace_ms > 0 and (index % batch_points == 0 or index == count):
+                        interruptible_sleep(pace_ms / 1000.0, draft_check)
+            finally:
+                BASE.mouse_event(up)
+            return {"ok": True, "dragged": True, "button": button, "points": count}
+        if op == "scroll":
+            if params.get("x") is not None:
+                point_state["used"] += 1
+                self._move_recorded_point(params["x"], params["y"])
+            steps = int(params.get("steps", 0))
+            horizontal = bool(params.get("horizontal", False))
+            flag = BASE.MOUSEEVENTF_HWHEEL if horizontal else BASE.MOUSEEVENTF_WHEEL
+            remaining = steps * 120
+            while remaining:
+                draft_check()
+                chunk = max(-1200, min(1200, remaining))
+                BASE.mouse_event(flag, chunk)
+                remaining -= chunk
+            return {"ok": True, "scroll_steps": steps, "horizontal": horizontal}
+        if op == "key":
+            draft_check()
+            BASE.press_combo(str(params["combo"]))
+            return {"ok": True, "combo": params["combo"]}
+        if op == "type":
+            text = str(params.get("text", ""))
+            if params.get("use_clipboard"):
+                draft_check()
+                transaction = replace_clipboard_text(text)
+                try:
+                    BASE.press_combo("ctrl+v")
+                finally:
+                    restore = finish_clipboard_text(transaction)
+                return {"ok": True, "typed_chars": len(text), "clipboard_restore": restore}
+            for character in text:
+                draft_check()
+                BASE.type_text(character)
+            return {"ok": True, "typed_chars": len(text)}
+        raise ValueError("unsupported recorded motion op: %s" % op)
+
+    def motion_record_run(self, params):
+        params = params or {}
+        if params.get("session_id"):
+            self._assert_native_session(params.get("session_id"))
+        name = str(params.get("name") or "").strip()
+        if not name:
+            raise AgentRequestError(
+                "motion_record_run requires name",
+                kind="missing_parameter",
+                details={"parameter": "name"},
+            )
+        block, resolved_parameters, actions = self.motion_block_store.resolve_run(
+            name,
+            params.get("parameters") or {},
+        )
+        try:
+            pace_ms = float(params.get("pace_ms", 0.0))
+            batch_points = int(params.get("batch_points", 64))
+            max_duration_s = float(params.get("max_duration_s", 30.0))
+        except (TypeError, ValueError):
+            raise AgentRequestError(
+                "recorded motion pacing values are invalid",
+                kind="invalid_recorded_motion_options",
+            )
+        if pace_ms < 0 or pace_ms > 1000 or batch_points < 1 or batch_points > 512 or not (0.01 <= max_duration_s <= 120):
+            raise AgentRequestError(
+                "recorded motion pacing values are out of range",
+                kind="invalid_recorded_motion_options",
+            )
+        required_points = self._recorded_point_count(actions)
+        if required_points > MAX_DIRECT_POINTS:
+            raise AgentRequestError(
+                "recorded motion exceeds direct point budget",
+                kind="recorded_motion_point_limit",
+                details={"required": required_points, "limit": MAX_DIRECT_POINTS},
+            )
+
+        source_hwnd = block.get("source_target_hwnd")
+        requested_hwnd = params.get("window_hwnd")
+        target_hwnd = int(requested_hwnd) if requested_hwnd is not None else source_hwnd
+        allow_rebind = bool(params.get("allow_target_rebind", False))
+        if source_hwnd is not None and target_hwnd is not None and int(source_hwnd) != int(target_hwnd) and not allow_rebind:
+            raise AgentRequestError(
+                "recorded motion block belongs to a different target window",
+                kind="recorded_block_target_changed",
+                details={"source_target_hwnd": source_hwnd, "target_hwnd": target_hwnd},
+                hint="Record a new block for the current window or explicitly set allow_target_rebind:true.",
+            )
+        target_info = BASE.describe_window(int(target_hwnd)) if target_hwnd is not None else None
+        source_pid = block.get("source_target_pid")
+        if (
+            source_pid and target_info is not None
+            and int(target_info.get("pid", 0) or 0) != int(source_pid)
+            and not allow_rebind
+        ):
+            raise AgentRequestError(
+                "recorded motion block target process changed",
+                kind="recorded_block_target_changed",
+                details={"source_target_pid": source_pid, "target_pid": target_info.get("pid")},
+            )
+        foreground_hwnd = int(BASE.user32.GetForegroundWindow() or 0)
+        foreground_info = BASE.describe_window(foreground_hwnd) if foreground_hwnd else None
+        if target_info is not None:
+            related = (
+                foreground_hwnd == int(target_hwnd)
+                or related_window_relation(
+                    target_info,
+                    foreground_info,
+                    describe_window=BASE.describe_window,
+                )
+            )
+            if not related:
+                raise ExternalInterferenceError(
+                    "recorded motion target is not foreground",
+                    {
+                        "kind": "foreground_not_target",
+                        "target_hwnd": target_hwnd,
+                        "foreground_hwnd": foreground_hwnd,
+                    },
+                )
+
+        run_id = "mr-%d-%s" % (int(time.time() * 1000), secrets.token_hex(3))
+        executed = []
+        started = time.perf_counter()
+        started_monotonic = time.monotonic()
+        point_state = {"limit": MAX_DIRECT_POINTS, "used": 0}
+        draft_check = self._draft_check("recorded_motion_run")
+        with self.action_lock:
+            self._raise_if_draft_pending("before_recorded_motion")
+            self.begin_agent_input()
+            try:
+                for index, action in enumerate(actions):
+                    if time.monotonic() - started_monotonic > max_duration_s:
+                        raise AgentRequestError(
+                            "recorded motion exceeded maximum duration",
+                            kind="recorded_motion_timeout",
+                            details={"max_duration_s": max_duration_s},
+                        )
+                    self._raise_if_draft_pending("before_recorded_motion_step_%d" % index)
+                    if target_info is not None:
+                        live_target = BASE.describe_window(int(target_hwnd))
+                        if (
+                            int(live_target.get("pid", 0) or 0) != int(target_info.get("pid", 0) or 0)
+                            or list(live_target.get("rect") or []) != list(target_info.get("rect") or [])
+                        ):
+                            raise ExternalInterferenceError(
+                                "recorded motion target changed during execution",
+                                {
+                                    "kind": "window_state_changed",
+                                    "target_hwnd": target_hwnd,
+                                    "rect_before": target_info.get("rect"),
+                                    "rect_after": live_target.get("rect"),
+                                    "pid_before": target_info.get("pid"),
+                                    "pid_after": live_target.get("pid"),
+                                },
+                            )
+                        live_fg = int(BASE.user32.GetForegroundWindow() or 0)
+                        live_fg_info = BASE.describe_window(live_fg) if live_fg else None
+                        if not (
+                            live_fg == int(target_hwnd)
+                            or related_window_relation(
+                                target_info, live_fg_info,
+                                describe_window=BASE.describe_window,
+                            )
+                        ):
+                            raise ExternalInterferenceError(
+                                "recorded motion target lost foreground",
+                                {
+                                    "kind": "foreground_changed_during_recorded_motion",
+                                    "target_hwnd": target_hwnd,
+                                    "foreground_hwnd": live_fg,
+                                },
+                            )
+                    action_result = self._run_direct_motion_action(
+                        action,
+                        pace_ms=pace_ms,
+                        batch_points=batch_points,
+                        point_state=point_state,
+                        started_monotonic=started_monotonic,
+                        max_duration_s=max_duration_s,
+                        draft_check=draft_check,
+                    )
+                    record = self.action_history.record(
+                        "%s:%d" % (run_id, index),
+                        dict(action["params"], op=action["op"]),
+                        target_hwnd=target_hwnd,
+                        input_surface_hwnd=foreground_hwnd,
+                        target_pid=((target_info or {}).get("pid")),
+                        input_surface_pid=((foreground_info or {}).get("pid")),
+                        foreground_relation=(
+                            None if foreground_hwnd == target_hwnd
+                            else related_window_relation(
+                                target_info, foreground_info,
+                                describe_window=BASE.describe_window,
+                            ) if target_info else None
+                        ),
+                        input_routing="recorded_block_direct",
+                        result=action_result,
+                    )
+                    executed.append({
+                        "index": index,
+                        "source_record_id": action.get("record_id"),
+                        "op": action["op"],
+                        "result": action_result,
+                        "action_record_id": record.get("record_id") if record else None,
+                    })
+            finally:
+                self.end_agent_input()
+        return {
+            "ok": True,
+            "run_id": run_id,
+            "name": name,
+            "input_mode": "direct",
+            "parameters": resolved_parameters,
+            "executed_count": len(executed),
+            "action_count": len(actions),
+            "points": point_state["used"],
+            "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
+            "actions": executed,
+        }
 
     def visual_reflex_define(self, params):
         return {"ok": True, "reflex": self.visual_reflex_manager.define(params)}
@@ -2944,6 +3346,12 @@ class AgentDaemon:
                 rect = [int(value) for value in (info.get("rect") or [])]
             except Exception:
                 continue
+            if related_window_relation(
+                target_window,
+                info,
+                describe_window=BASE.describe_window,
+            ):
+                continue
             if len(rect) != 4:
                 continue
             left, top = max(rx, rect[0]), max(ry, rect[1])
@@ -3423,6 +3831,19 @@ class AgentDaemon:
             "captured_ms": now_ms(),
             "file_written": False,
         }
+        if target_window is not None and foreground:
+            snapshot["foreground_relation"] = (
+                "target"
+                if int(foreground.get("hwnd", 0) or 0)
+                == int(target_window.get("hwnd", 0) or 0)
+                else related_window_relation(
+                    target_window,
+                    foreground,
+                    describe_window=BASE.describe_window,
+                )
+            )
+        else:
+            snapshot["foreground_relation"] = None
         if readiness is not None:
             snapshot["readiness"] = readiness
         visual_context = self._visual_context_summary(
@@ -3582,6 +4003,8 @@ class AgentDaemon:
             previous = self.active_native_session_id
             self.active_native_session_id = session_id
             self.active_native_session_touched = time.monotonic()
+        if previous != session_id:
+            self.motion_block_store.clear()
         if previous and previous != session_id:
             self.session_blocker_registry.restore(previous, "superseded")
             return previous
@@ -3651,9 +4074,12 @@ class AgentDaemon:
                 details={"parameter": "session_id"},
             )
         with self.session_owner_lock:
+            owns_motion_blocks = self.active_native_session_id in (None, session_id)
             if self.active_native_session_id == session_id:
                 self.active_native_session_id = None
                 self.active_native_session_touched = 0.0
+        if owns_motion_blocks:
+            self.motion_block_store.clear()
         return self.session_blocker_registry.restore(
             session_id,
             reason=str(params.get("reason") or "release"),
@@ -3751,11 +4177,15 @@ class AgentDaemon:
             )
             managed_hwnds = [item["hwnd"] for item in minimized]
             draft = self._pending_draft()
-            if foreground_before.get("role") == "target":
+            if foreground_before.get("role") in ("target", "target_modal"):
                 focus = {
                     "ok": True,
                     "focused": True,
-                    "method": "already_foreground",
+                    "method": (
+                        "already_foreground_modal"
+                        if foreground_before.get("role") == "target_modal"
+                        else "already_foreground"
+                    ),
                     "foreground": foreground_before,
                 }
             elif draft is not None:
@@ -3992,8 +4422,17 @@ class AgentDaemon:
         agent_hwnd = int(agent["hwnd"]) if agent else config.get("agent_hwnd")
         agent_title = str(config.get("agent_title_contains") or "").casefold()
         title_casefold = str((fg_info or {}).get("title") or "").casefold()
+        related = None
+        if fg_hwnd and fg_hwnd != int(target["hwnd"]):
+            related = related_window_relation(
+                target,
+                fg_info,
+                describe_window=BASE.describe_window,
+            )
         if fg_hwnd and fg_hwnd == int(target["hwnd"]):
             role = "target"
+        elif fg_hwnd and related:
+            role = "target_modal"
         elif fg_hwnd and (
             (agent_hwnd is not None and fg_hwnd == int(agent_hwnd))
             or (agent_title and agent_title in title_casefold)
@@ -4009,6 +4448,10 @@ class AgentDaemon:
             "info": fg_info,
             "rect": list((fg_info or {}).get("rect") or []),
             "title": (fg_info or {}).get("title"),
+            "related_popup": related,
+            "input_surface_hwnd": (
+                fg_hwnd if role in ("target", "target_modal") else None
+            ),
         }
 
     def _workspace_obstacles(self, target, agent=None):
@@ -4022,6 +4465,12 @@ class AgentDaemon:
             if hwnd == target_hwnd:
                 break
             if hwnd == agent_hwnd:
+                continue
+            if related_window_relation(
+                target,
+                info,
+                describe_window=BASE.describe_window,
+            ):
                 continue
             if info.get("rect"):
                 obstacles.append(dict(info))
@@ -4958,7 +5407,7 @@ class AgentDaemon:
         if (
             not params.get("retry_layout")
             and already_attempted
-            and foreground_before["role"] == "target"
+            and foreground_before["role"] in ("target", "target_modal")
             and not layout_before.get("needs_repair", False)
             and layout_before.get("kind") in ("left_half", "right_half", "fullscreen")
         ):
@@ -4976,6 +5425,9 @@ class AgentDaemon:
                 )
                 with self.stage_lock:
                     self.stage_mode = fast_mode
+                fast_foreground_hwnd = (
+                    foreground_before.get("input_surface_hwnd") or target_hwnd
+                )
                 return {
                     "ok": True,
                     "fast_path": True,
@@ -4990,8 +5442,15 @@ class AgentDaemon:
                     "cursor_restore": None,
                     "foreground_before_hwnd": before_fg,
                     "foreground_before": foreground_before,
-                    "foreground_after_hwnd": target_hwnd,
-                    "foreground_after_title": target.get("title"),
+                    "foreground_after_hwnd": fast_foreground_hwnd,
+                    "foreground_after_title": (
+                        foreground_before.get("title")
+                        if foreground_before["role"] == "target_modal"
+                        else target.get("title")
+                    ),
+                    "input_surface_hwnd": fast_foreground_hwnd,
+                    "foreground_role": foreground_before["role"],
+                    "related_popup": foreground_before.get("related_popup"),
                     "agent_before": agent,
                     "agent_after": agent_before_fast,
                     "target_after": target_before,
@@ -5061,10 +5520,17 @@ class AgentDaemon:
                 "target_after": target_after,
                 "config": config,
             }
-        force_foreground(target_hwnd)
-        deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline and int(BASE.user32.GetForegroundWindow() or 0) != target_hwnd:
-            time.sleep(0.03)
+        expected_foreground_hwnd = target_hwnd
+        if foreground_now["role"] == "target_modal":
+            expected_foreground_hwnd = int(
+                foreground_now.get("input_surface_hwnd")
+                or (foreground_now.get("info") or {}).get("hwnd", 0)
+            )
+        else:
+            force_foreground(target_hwnd)
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and int(BASE.user32.GetForegroundWindow() or 0) != target_hwnd:
+                time.sleep(0.03)
         placed, planned_rect, split_fit, refreshed_target = self._reconcile_split_placement(
             agent_hwnd, target_hwnd, config, mode, target_hwnd,
             placed, planned_rect, split_fit,
@@ -5072,9 +5538,6 @@ class AgentDaemon:
         if refreshed_target is not None:
             target_after = refreshed_target
         cursor_restore = None
-        if self.stage_cursor_at_agent and self.stage_resume_cursor is not None:
-            cursor_restore = self._move_pointer_smooth(self.stage_resume_cursor, minimum_duration=0.15)
-            self.stage_cursor_at_agent = False
         agent_after = BASE.describe_window(agent_hwnd)
         target_after = BASE.describe_window(target_hwnd)
         current_fg = int(BASE.user32.GetForegroundWindow() or 0)
@@ -5106,7 +5569,7 @@ class AgentDaemon:
         with self.stage_lock:
             self.stage_mode = mode
         return {
-            "ok": bool(placed) and current_fg == target_hwnd and split_fit_ok,
+            "ok": bool(placed) and current_fg == expected_foreground_hwnd and split_fit_ok,
             "mode": mode,
             "target_fullscreen": fullscreen,
             "target_layout_before": layout_before,
@@ -5121,6 +5584,8 @@ class AgentDaemon:
             "foreground_before": foreground_before,
             "foreground_after_hwnd": current_fg,
             "foreground_after_title": BASE.window_title(current_fg) if current_fg else "",
+            "foreground_role": foreground_now.get("role"),
+            "input_surface_hwnd": expected_foreground_hwnd,
             "agent_before": agent,
             "agent_after": agent_after,
             "target_after": target_after,
@@ -5174,8 +5639,6 @@ class AgentDaemon:
                 "config": config,
             }
         cursor_before = BASE.cursor_position()
-        if not self.stage_cursor_at_agent:
-            self.stage_resume_cursor = [int(cursor_before[0]), int(cursor_before[1])]
         work_area = self._work_area_bounds()
         if target is None:
             mode = "no_target"
@@ -5267,9 +5730,7 @@ class AgentDaemon:
                 "config": config,
                 "workspace_follow_sync": follow_sync,
             }
-        hover_point = self._agent_hover_point(agent_after.get("rect"))
-        cursor_move = self._move_pointer_smooth(hover_point, minimum_duration=0.15)
-        self.stage_cursor_at_agent = True
+        cursor_after = BASE.cursor_position()
         current_fg = int(BASE.user32.GetForegroundWindow() or 0)
         with self.stage_lock:
             self.stage_mode = mode
@@ -5280,9 +5741,9 @@ class AgentDaemon:
             "planned_agent_rect": planned_rect,
             "split_fit": split_fit,
             "cursor_before": [int(cursor_before[0]), int(cursor_before[1])],
-            "cursor_resume": list(self.stage_resume_cursor) if self.stage_resume_cursor else None,
-            "cursor_move": cursor_move,
-            "cursor_after": cursor_move["to"],
+            "cursor_resume": None,
+            "cursor_move": None,
+            "cursor_after": [int(cursor_after[0]), int(cursor_after[1])],
             "foreground_before_hwnd": before_fg,
             "foreground_after_hwnd": current_fg,
             "foreground_after_title": BASE.window_title(current_fg) if current_fg else "",
@@ -5367,14 +5828,15 @@ class AgentDaemon:
                     try:
                         entered = stage.get("entered") or {}
                         entered_target = entered.get("target_hwnd")
+                        entered_foreground = entered.get("input_surface_hwnd") or entered_target
                         current_foreground = int(BASE.user32.GetForegroundWindow() or 0)
                         native_session = self._native_session_active(
                             (job.get("params") or {}).get("session_id")
                         )
                         fast_thinking = bool(native_session or (
                             entered.get("fast_path")
-                            and entered_target is not None
-                            and current_foreground == int(entered_target)
+                            and entered_foreground is not None
+                            and current_foreground == int(entered_foreground)
                         ))
                         if fast_thinking:
                             stage["thinking"] = {
@@ -5500,6 +5962,7 @@ class AgentDaemon:
                     target_hwnd = int(capability_target["hwnd"])
                 except Exception:
                     capability_target = None
+            logical_target_hwnd = target_hwnd
             if target_hwnd is not None:
                 rect = list((capability_target or {}).get("rect") or [])
                 roi = None
@@ -5522,11 +5985,40 @@ class AgentDaemon:
                 self._ensure_visual_autopilot_target(target_hwnd)
             foreground_before_hwnd = int(BASE.user32.GetForegroundWindow() or 0)
             foreground_before_title = BASE.window_title(foreground_before_hwnd) if foreground_before_hwnd else ""
+            foreground_before_info = (
+                BASE.describe_window(foreground_before_hwnd)
+                if target_hwnd is not None and foreground_before_hwnd else None
+            )
+            foreground_relation = (
+                related_window_relation(
+                    capability_target or resolved_info,
+                    foreground_before_info,
+                    describe_window=BASE.describe_window,
+                )
+                if target_hwnd is not None
+                and foreground_before_hwnd
+                and foreground_before_hwnd != target_hwnd
+                else None
+            )
+            input_surface_hwnd = (
+                foreground_before_hwnd
+                if foreground_before_hwnd == target_hwnd or foreground_relation
+                else target_hwnd
+            )
+            input_surface_info = (
+                foreground_before_info
+                if foreground_relation
+                else (capability_target or resolved_info)
+            )
             visible_focus_click = False
-            if target_hwnd is not None and foreground_before_hwnd != target_hwnd:
+            if (
+                target_hwnd is not None
+                and foreground_before_hwnd != target_hwnd
+                and not foreground_relation
+            ):
                 if op == "click" and params.get("focus_if_visible") and params.get("x") is not None and params.get("y") is not None:
                     root = root_window_at(params["x"], params["y"])
-                    if root == target_hwnd:
+                    if root in (target_hwnd, input_surface_hwnd):
                         visible_focus_click = True
                     else:
                         raise ExternalInterferenceError(
@@ -5552,14 +6044,21 @@ class AgentDaemon:
             def window_after_state():
                 if target_hwnd is None:
                     return None
-                info = BASE.describe_window(target_hwnd)
+                info = BASE.describe_window(input_surface_hwnd)
+                logical_info = BASE.describe_window(target_hwnd)
                 current_fg = int(BASE.user32.GetForegroundWindow() or 0)
-                before_rect = list(resolved_info.get("rect") or [])
+                before_rect = list((input_surface_info or {}).get("rect") or [])
                 after_rect = list(info.get("rect") or [])
                 translated = len(before_rect) == 4 and before_rect[:2] != after_rect[:2]
                 resized = len(before_rect) == 4 and before_rect[2:] != after_rect[2:]
                 return {
                     "target_hwnd": target_hwnd,
+                    "logical_target_rect": list(logical_info.get("rect") or []),
+                    "input_surface_hwnd": input_surface_hwnd,
+                    "input_routing": (
+                        "foreground_modal" if foreground_relation else "bound_window"
+                    ),
+                    "foreground_relation": foreground_relation,
                     "rect_before": before_rect,
                     "rect_after": after_rect,
                     "translated": bool(translated),
@@ -5568,7 +6067,10 @@ class AgentDaemon:
                     "foreground_before_title": foreground_before_title,
                     "foreground_after_hwnd": current_fg,
                     "foreground_after_title": BASE.window_title(current_fg) if current_fg else "",
-                    "foreground_changed": bool(target_hwnd is not None and current_fg != target_hwnd),
+                    "foreground_changed": bool(
+                        target_hwnd is not None
+                        and current_fg not in (input_surface_hwnd, target_hwnd)
+                    ),
                 }
 
             if op == "scroll":
@@ -5730,6 +6232,22 @@ class AgentDaemon:
                     (time.perf_counter() - post_started) * 1000.0, 2
                 )
             result["elapsed_ms"] = round((time.perf_counter() - started) * 1000.0, 2)
+            action_record = self.action_history.record(
+                job["id"],
+                params,
+                target_hwnd=target_hwnd,
+                input_surface_hwnd=input_surface_hwnd,
+                target_pid=((capability_target or resolved_info or {}).get("pid")),
+                input_surface_pid=((input_surface_info or {}).get("pid")),
+                foreground_relation=foreground_relation,
+                input_routing=(
+                    "foreground_modal" if foreground_relation
+                    else ("bound_window" if target_hwnd is not None else "screen_input")
+                ),
+                result=result,
+            )
+            if action_record is not None:
+                result["action_record_id"] = action_record["record_id"]
             job["timings_ms"]["input_to_result_ms"] = round(
                 (time.perf_counter() - input_started_at) * 1000.0, 2
             )
@@ -6244,6 +6762,18 @@ class AgentDaemon:
             return self.visual_skill_stop(params)
         if method == "visual_skill_receipts":
             return self.visual_skill_receipts(params)
+        if method == "record_history":
+            return self.record_history(params)
+        if method == "motion_record_create":
+            return self.motion_record_create(params)
+        if method == "motion_record_get":
+            return self.motion_record_get(params)
+        if method == "motion_record_list":
+            return self.motion_record_list(params)
+        if method == "motion_record_delete":
+            return self.motion_record_delete(params)
+        if method == "motion_record_run":
+            return self.motion_record_run(params)
         if method == "visual_reflex_define":
             return self.visual_reflex_define(params)
         if method == "visual_reflex_list":

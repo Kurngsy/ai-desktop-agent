@@ -1,9 +1,11 @@
 """Stateful MCP desktop session with cheap background change detection."""
 
 from io import BytesIO
+import collections
 import copy
 import hashlib
 import json
+import math
 import secrets
 import threading
 import time
@@ -23,12 +25,21 @@ PENDING_FALLBACK_S = 0.8
 MAX_IDLE_POLL_S = 3.0
 WATCH_INTERVAL_S = 0.20
 WATCH_COLLECT_INTERVAL_S = 0.12
+DETAIL_MAX_WIDTH = 2000
+DETAIL_QUALITY = 85
+DETAIL_WIDTH_LIMIT = 3840
+DETAIL_QUALITY_LIMIT = 95
+MAX_OBSERVE_SERIES_COUNT = 8
+MAX_OBSERVE_SERIES_INTERVAL_MS = 5000.0
+MAX_OBSERVE_SERIES_TOTAL_MS = 30000.0
+MAX_RETAINED_OBSERVATION_SERIES = 8
 
 
 class DesktopMCPSession:
-    def __init__(self, bridge_factory, notify=None):
+    def __init__(self, bridge_factory, notify=None, access_check=None):
         self.bridge_factory = bridge_factory
         self.notify = notify or (lambda *_args, **_kwargs: None)
+        self.access_check = access_check
         self.lock = threading.RLock()
         self.foreground = None
         self.background = None
@@ -57,6 +68,9 @@ class DesktopMCPSession:
         self.last_draft_pending = None
         self.pending_actions = []
         self.action_sequence = 0
+        self.observation_series = collections.OrderedDict()
+        self.observation_series_threads = []
+        self.observation_series_sequence = 0
         self.stop_event = threading.Event()
         self.thread = None
         self.watcher_id = None
@@ -78,6 +92,7 @@ class DesktopMCPSession:
             "enrichment_completions": 0,
             "background_full_observations": 0,
             "explicit_full_observations": 0,
+            "detail_observations": 0,
             "ocr_runs": 0,
             "uia_runs": 0,
             "changes_detected": 0,
@@ -176,6 +191,53 @@ class DesktopMCPSession:
             return {"mime_type": "image/jpeg", "data": buffer.getvalue()}
         except Exception:
             return image
+
+    @staticmethod
+    def _detail_options(arguments):
+        raw_width = arguments.get("max_width", DETAIL_MAX_WIDTH)
+        raw_quality = arguments.get("quality", DETAIL_QUALITY)
+        try:
+            max_width = int(raw_width)
+            quality = int(raw_quality)
+        except (TypeError, ValueError):
+            raise AgentRequestError(
+                "detail max_width and quality must be integers",
+                kind="invalid_observation_options",
+                hint="Use max_width 320..3840 and quality 20..95.",
+            )
+        if max_width < 320 or max_width > DETAIL_WIDTH_LIMIT:
+            raise AgentRequestError(
+                "detail max_width must be between 320 and %d" % DETAIL_WIDTH_LIMIT,
+                kind="invalid_observation_options",
+                details={"max_width": max_width},
+            )
+        if quality < 20 or quality > DETAIL_QUALITY_LIMIT:
+            raise AgentRequestError(
+                "detail quality must be between 20 and %d" % DETAIL_QUALITY_LIMIT,
+                kind="invalid_observation_options",
+                details={"quality": quality},
+            )
+        region = arguments.get("region")
+        if region is not None:
+            if not isinstance(region, (list, tuple)) or len(region) != 4:
+                raise AgentRequestError(
+                    "detail region must be [x, y, width, height]",
+                    kind="invalid_observation_options",
+                )
+            try:
+                region = [int(value) for value in region]
+            except (TypeError, ValueError):
+                raise AgentRequestError(
+                    "detail region values must be integers",
+                    kind="invalid_observation_options",
+                )
+            if region[2] <= 0 or region[3] <= 0:
+                raise AgentRequestError(
+                    "detail region width and height must be positive",
+                    kind="invalid_observation_options",
+                    details={"region": region},
+                )
+        return max_width, quality, region
 
     @staticmethod
     def _project_draft_status(response):
@@ -483,6 +545,15 @@ class DesktopMCPSession:
 
     def _background_loop(self):
         while not self.stop_event.is_set():
+            if self.access_check is not None and not self.access_check():
+                self._stop_watcher()
+                self._restore_initialized_blockers("desktop_control_disabled")
+                with self.lock:
+                    self.background_sleeping = True
+                    if self.thread is threading.current_thread():
+                        self.thread = None
+                self._log({"type": "desktop_control_disabled"})
+                return
             idle_expired = False
             with self.lock:
                 if time.monotonic() - self.last_tool_monotonic > IDLE_LEASE_S:
@@ -646,13 +717,12 @@ class DesktopMCPSession:
     def _restore_initialized_blockers(self, reason):
         with self.lock:
             session_id = self.session_id
-            active = self.blockers_active
             bridge = self.foreground
             previous = (
                 dict(self.initialization.get("restoration"))
                 if self.initialization.get("restoration") else None
             )
-        if not active or not session_id or bridge is None:
+        if not session_id or bridge is None:
             return previous or {
                 "ok": True,
                 "session_id": session_id,
@@ -781,7 +851,14 @@ class DesktopMCPSession:
                 "target_window": {key: target.get(key) for key in ("hwnd", "title", "rect", "class_name")},
                 "window_rect": snapshot.get("window_rect"),
                 "cursor": snapshot.get("cursor"),
-                "foreground": {key: foreground.get(key) for key in ("hwnd", "title", "rect", "foreground")},
+                "foreground": {
+                    key: foreground.get(key)
+                    for key in (
+                        "hwnd", "title", "rect", "foreground", "pid",
+                        "owner", "popup_like",
+                    )
+                },
+                "foreground_relation": snapshot.get("foreground_relation"),
                 "observation": {
                     "coverage": observation.get("coverage"),
                     "missing": observation.get("missing"),
@@ -815,23 +892,334 @@ class DesktopMCPSession:
         }
         return compact
 
+    def _detail_snapshot(self, arguments, since_revision=None, bridge=None):
+        bridge = bridge or self.foreground
+        max_width, quality, requested_region = self._detail_options(arguments)
+        with self.lock:
+            target_hwnd = int(self.target_hwnd)
+            session_region = list(self.region) if self.region else None
+        region = requested_region if requested_region is not None else session_region
+        params = {
+            "window_hwnd": target_hwnd,
+            "max_width": max_width,
+            "quality": quality,
+            "exclude_occluders": True,
+            "defer_enrichment": False,
+        }
+        if region is not None:
+            params["region"] = list(region)
+        try:
+            observation = bridge.observe("snapshot", params)
+        except Exception as error:
+            raise AgentRequestError(
+                "detail observation failed: %s" % error,
+                kind="detail_observation_failed",
+            )
+        observation.metadata["draft_monitor"] = self._read_draft_status(bridge)
+        raw_snapshot = observation.metadata.get("snapshot") or {}
+        images = observation.images or []
+        if images:
+            image_info = {
+                "mode": "detail",
+                "fresh": True,
+                "requested_max_width": max_width,
+                "quality": quality,
+                "requested_region": list(region) if region is not None else None,
+                "region": raw_snapshot.get("region"),
+                "source_width": raw_snapshot.get("source_width"),
+                "source_height": raw_snapshot.get("source_height"),
+                "width": raw_snapshot.get("image_width"),
+                "height": raw_snapshot.get("image_height"),
+            }
+        else:
+            image_info = {
+                "mode": "none",
+                "fresh": True,
+                "requested_mode": "detail",
+                "requested_max_width": max_width,
+                "quality": quality,
+            }
+        with self.lock:
+            self.stats["detail_observations"] += 1
+            revision = self.revision
+        metadata = self._compact_metadata(
+            observation.metadata,
+            revision=revision,
+            age_ms=0.0,
+            since_revision=since_revision,
+            unchanged=False,
+            image_info=image_info,
+        )
+        return metadata, images
+
+    def _prepare_action_readback(self, readback):
+        if readback is None or readback is False:
+            return None
+        if readback is True:
+            readback = {}
+        if not isinstance(readback, dict):
+            raise AgentRequestError(
+                "readback must be an object",
+                kind="invalid_observation_options",
+                hint="Use readback:{region:[x,y,w,h],delay_ms:250,max_width:1600,quality:90}.",
+            )
+        try:
+            delay_ms = float(readback.get("delay_ms", 250))
+        except (TypeError, ValueError):
+            raise AgentRequestError(
+                "readback delay_ms must be a number",
+                kind="invalid_observation_options",
+            )
+        if delay_ms < 0 or delay_ms > 5000:
+            raise AgentRequestError(
+                "readback delay_ms must be between 0 and 5000",
+                kind="invalid_observation_options",
+            )
+        detail_arguments = {
+            key: value for key, value in readback.items() if key != "delay_ms"
+        }
+        detail_arguments["image_mode"] = "detail"
+        self._detail_options(detail_arguments)
+        return {
+            "delay_ms": delay_ms,
+            "detail_arguments": detail_arguments,
+        }
+
+    def _attach_action_readback(self, result, prepared):
+        if prepared is None:
+            return result, []
+        delay_ms = float(prepared["delay_ms"])
+        deadline = time.monotonic() + delay_ms / 1000.0
+        while not self.stop_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            self.stop_event.wait(min(0.05, remaining))
+        metadata, images = self._detail_snapshot(prepared["detail_arguments"])
+        result = dict(result)
+        result["readback"] = {
+            "delay_ms": round(delay_ms, 2),
+            "observation": metadata,
+        }
+        return result, images
+
+    @staticmethod
+    def _prepare_observe_series(arguments):
+        count = arguments.get("count", 1)
+        if isinstance(count, bool) or not isinstance(count, int):
+            raise AgentRequestError(
+                "desktop_observe count must be an integer",
+                kind="invalid_observation_options",
+            )
+        if count < 1 or count > MAX_OBSERVE_SERIES_COUNT:
+            raise AgentRequestError(
+                "desktop_observe count must be between 1 and %d" % MAX_OBSERVE_SERIES_COUNT,
+                kind="invalid_observation_options",
+                details={"count": count, "maximum": MAX_OBSERVE_SERIES_COUNT},
+            )
+        raw_interval = arguments.get(
+            "interval_ms",
+            250.0 if count > 1 else 0.0,
+        )
+        if isinstance(raw_interval, bool) or not isinstance(raw_interval, (int, float)):
+            raise AgentRequestError(
+                "desktop_observe interval_ms must be a number",
+                kind="invalid_observation_options",
+            )
+        interval_ms = float(raw_interval)
+        if (
+            not math.isfinite(interval_ms)
+            or interval_ms < 0
+            or interval_ms > MAX_OBSERVE_SERIES_INTERVAL_MS
+        ):
+            raise AgentRequestError(
+                "desktop_observe interval_ms must be between 0 and %d"
+                % int(MAX_OBSERVE_SERIES_INTERVAL_MS),
+                kind="invalid_observation_options",
+            )
+        total_ms = max(0, count - 1) * interval_ms
+        if total_ms > MAX_OBSERVE_SERIES_TOTAL_MS:
+            raise AgentRequestError(
+                "desktop_observe observation series exceeds the %d ms budget"
+                % int(MAX_OBSERVE_SERIES_TOTAL_MS),
+                kind="invalid_observation_options",
+                details={
+                    "count": count,
+                    "interval_ms": interval_ms,
+                    "total_ms": total_ms,
+                    "maximum_total_ms": MAX_OBSERVE_SERIES_TOTAL_MS,
+                },
+            )
+        return count, interval_ms
+
+    def _series_view_locked(self, series):
+        observations = copy.deepcopy(series["observations"])
+        images = [dict(item) for item in series["images"]]
+        requested = int(series["requested_count"])
+        finished = series.get("finished") or time.monotonic()
+        return {
+            "ok": True,
+            "session_id": self.session_id,
+            "series_id": series["series_id"],
+            "requested_count": requested,
+            "count": len(observations),
+            "remaining": max(0, requested - len(observations)),
+            "interval_ms": round(float(series["interval_ms"]), 2),
+            "elapsed_ms": round((finished - series["started"]) * 1000.0, 2),
+            "image_count": len(images),
+            "complete": bool(series["complete"]),
+            "cancelled": bool(series["cancelled"]),
+            "error": series["error"],
+            "observations": observations,
+        }, images
+
+    @staticmethod
+    def _append_series_sample_locked(series, sample, sample_images):
+        first_image = len(series["images"])
+        series["images"].extend(sample_images)
+        sample["image_indices"] = list(range(first_image, len(series["images"])))
+        series["observations"].append(sample)
+
+    def _run_observation_series(self, series_id, sample_arguments, count,
+                                interval_ms, started, next_at):
+        interval_s = interval_ms / 1000.0
+        try:
+            for index in range(1, count):
+                next_at += interval_s
+                remaining = next_at - time.monotonic()
+                if remaining > 0 and self.stop_event.wait(remaining):
+                    return
+                if self.stop_event.is_set():
+                    return
+                if self.access_check is not None and not self.access_check():
+                    return
+                with self.lock:
+                    if series_id not in self.observation_series:
+                        return
+                    bridge = self.background or self.foreground
+                    if bridge is None or self.session_id is None:
+                        return
+                metadata, sample_images = self._observe_once(
+                    dict(sample_arguments), bridge=bridge
+                )
+                sample = dict(metadata)
+                sample["sample_index"] = index
+                sample["offset_ms"] = round((time.monotonic() - started) * 1000.0, 2)
+                with self.lock:
+                    series = self.observation_series.get(series_id)
+                    if series is None:
+                        return
+                    self._append_series_sample_locked(series, sample, sample_images)
+                    if index + 1 >= count:
+                        series["complete"] = True
+                        series["finished"] = time.monotonic()
+        except Exception as error:
+            with self.lock:
+                series = self.observation_series.get(series_id)
+                if series is not None:
+                    series["error"] = "%s: %s" % (type(error).__name__, error)
+                    series["complete"] = True
+                    series["finished"] = time.monotonic()
+        finally:
+            with self.lock:
+                series = self.observation_series.get(series_id)
+                if series is not None:
+                    if not series.get("complete"):
+                        series["cancelled"] = True
+                    series["complete"] = True
+                    if series.get("finished") is None:
+                        series["finished"] = time.monotonic()
+
+    def _get_observation_series(self, series_id):
+        self._touch_activity()
+        with self.lock:
+            series = self.observation_series.get(str(series_id))
+            if series is None:
+                raise AgentRequestError(
+                    "observation series was not found or expired",
+                    kind="observation_series_not_found",
+                    details={"series_id": str(series_id)},
+                )
+            return self._series_view_locked(series)
+
     def observe(self, arguments):
         if self.session_id is None:
             raise AgentRequestError("desktop session is not active", kind="desktop_session_required", hint="Call desktop_session first.")
+        series_id = str(arguments.get("series_id") or "").strip()
+        if series_id:
+            return self._get_observation_series(series_id)
+        count, interval_ms = self._prepare_observe_series(arguments)
+        sample_arguments = {
+            key: value for key, value in arguments.items()
+            if key not in ("count", "interval_ms")
+        }
+        if count == 1:
+            return self._observe_once(sample_arguments)
+        started = time.monotonic()
+        metadata, first_images = self._observe_once(dict(sample_arguments))
+        first = dict(metadata)
+        first["sample_index"] = 0
+        first["offset_ms"] = 0.0
+        with self.lock:
+            self.observation_series_sequence += 1
+            series_id = "obs-series-%d-%s" % (
+                self.observation_series_sequence,
+                secrets.token_hex(3),
+            )
+            while len(self.observation_series) >= MAX_RETAINED_OBSERVATION_SERIES:
+                self.observation_series.popitem(last=False)
+            series = {
+                "series_id": series_id,
+                "requested_count": count,
+                "interval_ms": interval_ms,
+                "started": started,
+                "observations": [],
+                "images": [],
+                "complete": False,
+                "cancelled": False,
+                "error": None,
+                "finished": None,
+            }
+            self._append_series_sample_locked(series, first, first_images)
+            self.observation_series[series_id] = series
+            first_view, first_view_images = self._series_view_locked(series)
+            thread = threading.Thread(
+                target=self._run_observation_series,
+                args=(series_id, dict(sample_arguments), count, interval_ms, started, time.monotonic()),
+                name="observe-series-%d" % self.observation_series_sequence,
+                daemon=True,
+            )
+            self.observation_series_threads = [
+                item for item in self.observation_series_threads if item.is_alive()
+            ]
+            self.observation_series_threads.append(thread)
+        thread.start()
+        return first_view, first_view_images
+
+    def _observe_once(self, arguments, bridge=None):
+        if self.session_id is None:
+            raise AgentRequestError("desktop session is not active", kind="desktop_session_required", hint="Call desktop_session first.")
+        bridge = bridge or self.foreground
         self._touch_activity()
         self._ensure_background()
-        self._poll_enrichment(self.foreground)
         mode = str(arguments.get("image_mode") or "auto").lower()
         if arguments.get("include_image") is False:
             mode = "none"
-        if mode not in ("auto", "full", "none"):
-            raise AgentRequestError("image_mode must be auto, full or none", kind="invalid_image_mode")
         since = arguments.get("since_revision")
+        if mode not in ("auto", "detail", "full", "none"):
+            raise AgentRequestError("image_mode must be auto, detail, full or none", kind="invalid_image_mode")
+        detail_requested = mode != "none" and (
+            mode == "detail"
+            or any(arguments.get(key) is not None for key in ("max_width", "quality", "region"))
+        )
+        if detail_requested:
+            return self._detail_snapshot(arguments, since_revision=since, bridge=bridge)
+        self._poll_enrichment(bridge)
         with self.lock:
             age_ms = round((time.monotonic() - self.latest_received_monotonic) * 1000.0, 2) if self.latest_received_monotonic is not None else None
             needs_refresh = self.latest is None or self.dirty_change or (since is None and (age_ms is None or age_ms > 1500.0))
         if needs_refresh:
-            self._refresh(self.foreground, "explicit_observe")
+            self._refresh(bridge, "explicit_observe")
             with self.lock:
                 age_ms = 0.0
         with self.lock:
@@ -841,8 +1229,18 @@ class DesktopMCPSession:
             images = latest.images if latest is not None else []
             image_info = {"mode": "none"}
             selected_images = []
+            snapshot_meta = latest.metadata.get("snapshot") or {}
+            modal_foreground = snapshot_meta.get("foreground_relation") not in (
+                None, "target"
+            )
             if mode == "full" or (mode == "auto" and not unchanged and not self.latest_enrichment_only and (self.latest_image_changed or self.latest_image_diff is None)):
-                if mode == "auto" and self.latest_image_changed and self.latest_image_diff and self.latest_image_diff.get("coverage_ratio", 0.0) <= 0.55:
+                if (
+                    mode == "auto"
+                    and self.latest_image_changed
+                    and self.latest_image_diff
+                    and self.latest_image_diff.get("coverage_ratio", 0.0) <= 0.55
+                    and not modal_foreground
+                ):
                     bbox = self.latest_image_diff["bbox"]
                     selected = self._crop_image(images[0], bbox) if images else None
                     if selected:
@@ -965,7 +1363,12 @@ class DesktopMCPSession:
                 details={"response": response},
                 hint=error.get("hint"),
             )
-        result_rect = (((response.get("result") or {}).get("post_observation") or {}).get("foreground") or {}).get("rect")
+        action_result = response.get("result") or {}
+        action_telemetry = action_result.get("window_telemetry") or {}
+        result_rect = (
+            action_telemetry.get("logical_target_rect")
+            or ((action_result.get("post_observation") or {}).get("foreground") or {}).get("rect")
+        )
         with self.lock:
             self._update_geometry_locked(result_rect)
         self._log({"type": "desktop_action_dispatched", **pending})
@@ -978,6 +1381,13 @@ class DesktopMCPSession:
             "geometry_revision": self.geometry_revision,
             "window_rect": list(self.window_rect) if self.window_rect else result_rect,
         }
+        if action_telemetry.get("input_surface_hwnd") is not None:
+            result["input_surface_hwnd"] = action_telemetry.get("input_surface_hwnd")
+            result["logical_target_hwnd"] = action_telemetry.get("target_hwnd")
+            result["input_routing"] = action_telemetry.get("input_routing")
+            result["foreground_relation"] = action_telemetry.get("foreground_relation")
+        if action_result.get("action_record_id"):
+            result["action_record_id"] = action_result.get("action_record_id")
         return result
 
     def act(self, arguments):
@@ -988,22 +1398,35 @@ class DesktopMCPSession:
             params["window_hwnd"] = int(arguments["window_hwnd"])
         return self._dispatch_action(self.foreground, str(arguments["op"]), params)
 
+    def act_with_readback(self, arguments):
+        readback = self._prepare_action_readback(arguments.get("readback"))
+        result = self.act(arguments)
+        return self._attach_action_readback(result, readback)
+
     def sequence(self, arguments):
         if self.session_id is None:
             raise AgentRequestError("desktop session is not active", kind="desktop_session_required")
         actions = arguments.get("actions")
         if not isinstance(actions, list) or not actions or len(actions) > 20:
             raise AgentRequestError("actions must contain 1..20 entries", kind="invalid_sequence")
-        results = []
+        raw_pace = arguments.get("pace_ms", 0)
+        if isinstance(raw_pace, bool) or not isinstance(raw_pace, (int, float)):
+            raise AgentRequestError("pace_ms must be a number", kind="invalid_sequence")
+        pace_ms = float(raw_pace)
+        if not math.isfinite(pace_ms) or pace_ms < 0 or pace_ms > 1000:
+            raise AgentRequestError("pace_ms must be between 0 and 1000", kind="invalid_sequence")
+        dispatched = 0
         for index, item in enumerate(actions):
             self._touch_activity()
             draft = self._read_draft_status(self.foreground)
             if draft.get("available") and draft.get("pending_intervention"):
                 return {
                     "session_id": self.session_id,
-                    "actions": results,
+                    "action_count": len(actions),
+                    "dispatched_count": dispatched,
                     "aborted": True,
                     "remaining_actions": len(actions) - index,
+                    "reason": "draft_pending",
                     "draft_monitor": draft,
                 }
             if not isinstance(item, dict):
@@ -1011,8 +1434,196 @@ class DesktopMCPSession:
             params = dict(item.get("params") or {})
             if arguments.get("window_hwnd") is not None:
                 params["window_hwnd"] = int(arguments["window_hwnd"])
-            results.append(self._dispatch_action(self.foreground, str(item.get("op")), params))
-        return {"session_id": self.session_id, "actions": results, "aborted": False}
+            self._dispatch_action(self.foreground, str(item.get("op")), params)
+            dispatched += 1
+            if pace_ms > 0 and index + 1 < len(actions):
+                if self.stop_event.wait(pace_ms / 1000.0):
+                    return {
+                        "session_id": self.session_id,
+                        "action_count": len(actions),
+                        "dispatched_count": dispatched,
+                        "aborted": True,
+                        "remaining_actions": len(actions) - index - 1,
+                        "reason": "session_released",
+                    }
+        return {
+            "session_id": self.session_id,
+            "action_count": len(actions),
+            "dispatched_count": dispatched,
+            "aborted": False,
+        }
+
+    def sequence_with_readback(self, arguments):
+        readback = self._prepare_action_readback(arguments.get("readback"))
+        result = self.sequence(arguments)
+        if result.get("aborted"):
+            return result, []
+        return self._attach_action_readback(result, readback)
+
+    def skill(self, arguments):
+        if self.session_id is None:
+            raise AgentRequestError(
+                "desktop session is not active",
+                kind="desktop_session_required",
+            )
+        operation = str(arguments.get("operation") or "").strip().lower()
+        if operation == "define":
+            definition = arguments.get("definition")
+            if not isinstance(definition, dict):
+                raise AgentRequestError(
+                    "desktop_skill define requires a definition object",
+                    kind="invalid_skill_definition",
+                )
+            response = self.foreground.call("visual_skill_define", definition)
+        elif operation == "run":
+            name = str(arguments.get("name") or "").strip()
+            if not name:
+                raise AgentRequestError(
+                    "desktop_skill run requires name",
+                    kind="missing_parameter",
+                    details={"parameter": "name"},
+                )
+            with self.lock:
+                target_hwnd = self.target_hwnd
+            bindings = {"window_hwnd": int(target_hwnd)} if target_hwnd else {}
+            bindings.update(dict(arguments.get("bindings") or {}))
+            run_params = {
+                "name": name,
+                "bindings": bindings,
+                "allow_foreground_takeover": bool(
+                    arguments.get("allow_foreground_takeover", False)
+                ),
+            }
+            response = self.foreground.call("visual_skill_run", run_params)
+            if response.get("ok") and arguments.get("wait", True):
+                run = response.get("run") or {}
+                run_id = run.get("run_id")
+                try:
+                    timeout_s = float(arguments.get("wait_timeout_s", 30.0))
+                except (TypeError, ValueError):
+                    timeout_s = 30.0
+                timeout_s = max(0.01, min(120.0, timeout_s))
+                if run_id:
+                    deadline = time.monotonic() + timeout_s
+                    while True:
+                        status = self.foreground.call(
+                            "visual_skill_status",
+                            {"run_id": str(run_id)},
+                        )
+                        current = status.get("run") or {}
+                        if current.get("status") in (
+                            "completed", "failed", "stopped"
+                        ):
+                            response = status
+                            break
+                        if time.monotonic() >= deadline:
+                            response = status
+                            response["wait_timed_out"] = True
+                            break
+                        time.sleep(0.08)
+        elif operation in ("list", "status", "receipts", "stop"):
+            params = {}
+            if arguments.get("run_id") is not None:
+                params["run_id"] = str(arguments["run_id"])
+            response = self.foreground.call(
+                "visual_skill_%s" % operation,
+                params,
+            )
+        elif operation in ("get", "delete"):
+            name = str(arguments.get("name") or "").strip()
+            if not name:
+                raise AgentRequestError(
+                    "desktop_skill %s requires name" % operation,
+                    kind="missing_parameter",
+                    details={"parameter": "name"},
+                )
+            response = self.foreground.call(
+                "visual_skill_%s" % operation,
+                {"name": name},
+            )
+        else:
+            raise AgentRequestError(
+                "desktop_skill operation must be define, run, list, get, delete, status, stop or receipts",
+                kind="invalid_skill_operation",
+            )
+        if response.get("ok") is not True:
+            error = response.get("error") or {}
+            raise AgentRequestError(
+                error.get("message") or "desktop skill request failed",
+                kind=error.get("kind") or "desktop_skill_failed",
+                details={"response": response},
+                hint=error.get("hint"),
+            )
+        return response
+
+    def record(self, arguments):
+        if self.session_id is None:
+            raise AgentRequestError(
+                "desktop session is not active",
+                kind="desktop_session_required",
+            )
+        operation = str(arguments.get("operation") or "").strip().lower()
+        if operation == "history":
+            response = self.foreground.call(
+                "record_history",
+                {"limit": int(arguments.get("limit", 50))},
+            )
+        elif operation == "create":
+            params = {
+                key: value for key, value in arguments.items()
+                if key != "operation"
+            }
+            response = self.foreground.call("motion_record_create", params)
+        elif operation == "run":
+            name = str(arguments.get("name") or "").strip()
+            if not name:
+                raise AgentRequestError(
+                    "desktop_record run requires name",
+                    kind="missing_parameter",
+                    details={"parameter": "name"},
+                )
+            with self.lock:
+                target_hwnd = self.target_hwnd
+            params = {
+                "name": name,
+                "parameters": dict(arguments.get("parameters") or {}),
+                "session_id": self.session_id,
+                "pace_ms": float(arguments.get("pace_ms", 0.0)),
+                "batch_points": int(arguments.get("batch_points", 64)),
+                "max_duration_s": float(arguments.get("max_duration_s", 30.0)),
+                "allow_target_rebind": bool(arguments.get("allow_target_rebind", False)),
+            }
+            if target_hwnd is not None:
+                params["window_hwnd"] = int(target_hwnd)
+            response = self.foreground.call("motion_record_run", params)
+        elif operation in ("get", "delete"):
+            name = str(arguments.get("name") or "").strip()
+            if not name:
+                raise AgentRequestError(
+                    "desktop_record %s requires name" % operation,
+                    kind="missing_parameter",
+                    details={"parameter": "name"},
+                )
+            response = self.foreground.call(
+                "motion_record_%s" % operation,
+                {"name": name},
+            )
+        elif operation == "list":
+            response = self.foreground.call("motion_record_list", {})
+        else:
+            raise AgentRequestError(
+                "desktop_record operation must be history, create, run, get, list or delete",
+                kind="invalid_record_operation",
+            )
+        if response.get("ok") is not True:
+            error = response.get("error") or {}
+            raise AgentRequestError(
+                error.get("message") or "desktop record request failed",
+                kind=error.get("kind") or "desktop_record_failed",
+                details={"response": response},
+                hint=error.get("hint"),
+            )
+        return response
 
     def acknowledge_draft(self, arguments):
         if self.session_id is None:
@@ -1037,6 +1648,14 @@ class DesktopMCPSession:
         self.thread = None
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=1.0)
+        with self.lock:
+            series_threads = list(self.observation_series_threads)
+            self.observation_series_threads = []
+        for series_thread in series_threads:
+            if series_thread is not threading.current_thread():
+                series_thread.join(timeout=1.0)
+        with self.lock:
+            self.observation_series.clear()
         restoration = self._restore_initialized_blockers("release")
         foreground = self.foreground
         background = self.background
@@ -1065,4 +1684,5 @@ class DesktopMCPSession:
             self.last_draft_revision = None
             self.last_draft_pending = None
             self.pending_actions = []
+            self.observation_series.clear()
         return summary

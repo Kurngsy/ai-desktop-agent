@@ -3,7 +3,8 @@
 import math
 
 
-DEFAULT_DRAFT_ACTIVE_INTERVAL_S = 0.5
+DEFAULT_DRAFT_ACTIVE_INTERVAL_S = 1.0
+DEFAULT_DRAFT_FOREGROUND_INTERVAL_S = 0.5
 DEFAULT_DRAFT_IDLE_INTERVAL_S = None
 MAX_DRAFT_IDLE_INTERVAL_S = 60.0
 DEFAULT_VISUAL_AUTOPILOT_CONFIG = {
@@ -24,6 +25,12 @@ def normalize_draft_monitor_config(config):
     normalized = dict(config)
     interval = float(normalized.get("interval", DEFAULT_DRAFT_ACTIVE_INTERVAL_S))
     normalized["interval"] = interval
+    normalized["foreground_interval"] = float(
+        normalized.get(
+            "foreground_interval",
+            DEFAULT_DRAFT_FOREGROUND_INTERVAL_S,
+        )
+    )
     raw_idle = normalized.get("idle_interval", DEFAULT_DRAFT_IDLE_INTERVAL_S)
     if raw_idle is None or raw_idle is False:
         normalized["idle_interval"] = None

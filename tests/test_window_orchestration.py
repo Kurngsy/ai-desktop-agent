@@ -516,6 +516,56 @@ class WindowOrchestrationTests(unittest.TestCase):
         )
         move.assert_not_called()
 
+    def test_thinking_stage_does_not_move_pointer_back_to_agent(self):
+        target = window(22, "Browser", [1280, 0, 2560, 1380], pid=20)
+        agent = window(11, "ChatGPT", [0, 0, 1280, 1380], pid=10)
+        planned, fit = agent_daemon.compute_split_agent_rect(WORK, target["rect"])
+        self.daemon.stage_config.update({
+            "agent_hwnd": 11,
+            "target_hwnd": 22,
+            "preferred_layout": "right_half",
+        })
+        with mock.patch.object(
+            self.daemon,
+            "find_window_info",
+            side_effect=lambda **kwargs: (
+                dict(agent) if kwargs.get("window_hwnd") == 11 else dict(target)
+            ),
+        ), mock.patch.object(
+            self.daemon,
+            "_foreground_classification",
+            return_value={"role": "target", "hwnd": 22},
+        ), mock.patch.object(
+            agent_daemon.BASE.user32, "GetForegroundWindow", return_value=11
+        ), mock.patch.object(
+            agent_daemon.BASE, "cursor_position", return_value=(500, 500)
+        ), mock.patch.object(
+            agent_daemon.BASE,
+            "describe_window",
+            side_effect=[dict(target), dict(agent), dict(target)],
+        ), mock.patch.object(
+            agent_daemon, "force_foreground"
+        ), mock.patch.object(
+            self.daemon,
+            "_place_agent",
+            return_value=(True, planned, fit),
+        ), mock.patch.object(
+            self.daemon,
+            "_reconcile_split_placement",
+            return_value=(True, planned, fit, dict(target)),
+        ), mock.patch.object(
+            self.daemon, "_move_pointer_smooth"
+        ) as move, mock.patch.object(
+            agent_daemon.time, "sleep"
+        ):
+            result = self.daemon.thinking_stage({})
+        self.assertTrue(result["ok"])
+        move.assert_not_called()
+        self.assertIsNone(result["cursor_move"])
+        self.assertIsNone(result["cursor_resume"])
+        self.assertEqual(result["cursor_after"], [500, 500])
+        self.assertFalse(self.daemon.stage_cursor_at_agent)
+
     def test_execution_stage_respects_fullscreen_on_first_attempt(self):
         full = window(22, "Browser", [0, 0, 2560, 1380], pid=20)
         config = {
@@ -588,6 +638,43 @@ class WindowOrchestrationTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertTrue(result["fast_path"])
         self.assertEqual(result["layout_decision"], "already_valid_foreground_fast_path")
+        place.assert_not_called()
+        foreground.assert_not_called()
+
+    def test_execution_stage_accepts_owned_modal_as_target_foreground(self):
+        agent = window(11, "ChatGPT", [0, 0, 1280, 1380], pid=10)
+        target = window(22, "Paint", [1280, 0, 2560, 1380], pid=20)
+        modal = window(60, "Edit Colors", [1600, 300, 2100, 700], pid=20)
+        modal.update({"owner": 22, "popup_like": True})
+
+        def find(title_contains=None, window_hwnd=None, **_kwargs):
+            return dict(agent) if window_hwnd == 11 or title_contains == "ChatGPT" else dict(target)
+
+        self.daemon.configure_stage({"agent_hwnd": 11, "target_hwnd": 22})
+        self.daemon._stage_target_attempted = True
+        with mock.patch.object(self.daemon, "find_window_info", side_effect=find), \
+                mock.patch.object(
+                    self.daemon,
+                    "_foreground_classification",
+                    return_value={
+                        "role": "target_modal",
+                        "hwnd": 60,
+                        "input_surface_hwnd": 60,
+                        "related_popup": "owned_dialog",
+                        "info": modal,
+                    },
+                ), \
+                mock.patch.object(
+                    agent_daemon.BASE, "describe_window",
+                    side_effect=lambda hwnd: dict(agent if int(hwnd) == 11 else target),
+                ), \
+                mock.patch.object(self.daemon, "_place_agent") as place, \
+                mock.patch.object(agent_daemon, "force_foreground") as foreground:
+            result = self.daemon.execution_stage({})
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["fast_path"])
+        self.assertEqual(result["foreground_role"], "target_modal")
+        self.assertEqual(result["input_surface_hwnd"], 60)
         place.assert_not_called()
         foreground.assert_not_called()
 

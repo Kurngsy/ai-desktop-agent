@@ -166,6 +166,60 @@ class DaemonHelperTests(unittest.TestCase):
             "y2_from_top": 40,
         })
 
+    def test_interruptible_drag_emits_real_move_events_while_button_is_down(self):
+        moves = []
+        buttons = []
+
+        def fake_move(x, y, duration, **kwargs):
+            moves.append((x, y, duration, bool(kwargs.get("emit_mouse_moves"))))
+            return {
+                "start_position": [0, 0],
+                "target_position": [int(x), int(y)],
+                "end_position": [int(x), int(y)],
+                "external_pointer_interference": False,
+                "pointer_on_target": True,
+            }
+
+        with mock.patch.object(agent_daemon, "instrumented_move_to", side_effect=fake_move), \
+                mock.patch.object(
+                    agent_daemon.BASE,
+                    "mouse_event",
+                    side_effect=lambda flag, data=0, dx=0, dy=0: buttons.append(flag),
+                ), \
+                mock.patch.object(agent_daemon.BASE, "cursor_position", return_value=(80, 0)), \
+                mock.patch.object(agent_daemon, "interruptible_sleep"):
+            result = agent_daemon.interruptible_drag(
+                0, 0, 80, 0, duration=0.1, button="left", interrupt_check=lambda: None
+            )
+
+        self.assertTrue(result["dragged"])
+        self.assertFalse(moves[0][3])
+        self.assertTrue(moves[1][3])
+        self.assertEqual(
+            buttons,
+            [agent_daemon.BASE.MOUSEEVENTF_LEFTDOWN, agent_daemon.BASE.MOUSEEVENTF_LEFTUP],
+        )
+
+    def test_absolute_pointer_move_uses_normalized_virtual_desktop_coordinates(self):
+        metrics = {76: 0, 77: 0, 78: 2560, 79: 1380}
+        with mock.patch.object(
+            agent_daemon.BASE.user32,
+            "GetSystemMetrics",
+            side_effect=lambda index: metrics[index],
+        ), mock.patch.object(agent_daemon.BASE, "mouse_event") as mouse_event, \
+                mock.patch.object(agent_daemon.BASE, "cursor_position", return_value=(140, 60)):
+            agent_daemon.BASE.move_pointer_absolute(140, 60)
+
+        expected_x = int(round(140 * 65535.0 / 2559.0))
+        expected_y = int(round(60 * 65535.0 / 1379.0))
+        mouse_event.assert_called_once_with(
+            agent_daemon.BASE.MOUSEEVENTF_MOVE
+            | agent_daemon.BASE.MOUSEEVENTF_ABSOLUTE
+            | agent_daemon.BASE.MOUSEEVENTF_VIRTUALDESK,
+            dx=expected_x,
+            dy=expected_y,
+        )
+
     def test_ui_tree_returns_bounded_uia_projection(self):
         info = window_info(11, "native form", [100, 50, 900, 700])
         info.update({"matched_by": "window_hwnd", "match_count": 1})

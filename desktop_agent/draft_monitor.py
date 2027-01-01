@@ -9,6 +9,7 @@ try:
     from desktop_agent.errors import AgentRequestError
     from desktop_agent.monitoring_config import (
         DEFAULT_DRAFT_ACTIVE_INTERVAL_S,
+        DEFAULT_DRAFT_FOREGROUND_INTERVAL_S,
         DEFAULT_DRAFT_IDLE_INTERVAL_S,
         MAX_DRAFT_IDLE_INTERVAL_S,
     )
@@ -18,10 +19,14 @@ except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
     from errors import AgentRequestError
     from monitoring_config import (
         DEFAULT_DRAFT_ACTIVE_INTERVAL_S,
+        DEFAULT_DRAFT_FOREGROUND_INTERVAL_S,
         DEFAULT_DRAFT_IDLE_INTERVAL_S,
         MAX_DRAFT_IDLE_INTERVAL_S,
     )
     from time_utils import now_ms
+
+
+DRAFT_FOREGROUND_WATCH_INTERVAL_S = 0.25
 
 
 class DraftMonitor:
@@ -40,6 +45,18 @@ class DraftMonitor:
         self.interval = float(config.get("interval", DEFAULT_DRAFT_ACTIVE_INTERVAL_S))
         if not math.isfinite(self.interval) or self.interval < 0.10 or self.interval > 10.0:
             raise ValueError("draft monitor interval must be between 0.10 and 10.0 seconds")
+        self.foreground_interval = float(config.get(
+            "foreground_interval",
+            DEFAULT_DRAFT_FOREGROUND_INTERVAL_S,
+        ))
+        if (
+            not math.isfinite(self.foreground_interval)
+            or self.foreground_interval < 0.10
+            or self.foreground_interval > 10.0
+        ):
+            raise ValueError(
+                "draft monitor foreground_interval must be between 0.10 and 10.0 seconds"
+            )
         raw_idle = config.get("idle_interval", DEFAULT_DRAFT_IDLE_INTERVAL_S)
         if raw_idle is None or raw_idle is False:
             self.idle_interval = None
@@ -47,12 +64,12 @@ class DraftMonitor:
             idle_interval = float(raw_idle)
             if (
                 not math.isfinite(idle_interval)
-                or idle_interval < self.interval
+                or idle_interval < max(self.interval, self.foreground_interval)
                 or idle_interval > MAX_DRAFT_IDLE_INTERVAL_S
             ):
                 raise ValueError(
-                    "draft monitor idle_interval must be null or between interval and %.1f seconds"
-                    % MAX_DRAFT_IDLE_INTERVAL_S
+                    "draft monitor idle_interval must be null or no shorter than both active intervals and no more than %.1f seconds"
+                % MAX_DRAFT_IDLE_INTERVAL_S
                 )
             self.idle_interval = idle_interval
         self.condition = threading.Condition()
@@ -68,6 +85,7 @@ class DraftMonitor:
         self.started_ms = now_ms()
         self.polling_mode = "active"
         self.current_interval = self.interval
+        self.foreground_active = False
         self._wake_generation = 0
         self._waiters = 0
 
@@ -96,11 +114,36 @@ class DraftMonitor:
         except Exception:
             return False
 
+    def _target_is_foreground(self):
+        try:
+            foreground_hwnd = int(BASE.user32.GetForegroundWindow() or 0)
+            if not foreground_hwnd:
+                return False
+            if self.resolved_hwnd is not None and foreground_hwnd == int(self.resolved_hwnd):
+                return True
+            if self.window_hwnd is not None and foreground_hwnd == int(self.window_hwnd):
+                return True
+            if self.window_title_contains:
+                title = str(BASE.window_title(foreground_hwnd) or "").casefold()
+                return self.window_title_contains.casefold() in title
+        except Exception:
+            return False
+        return False
+
     def _poll_policy(self):
+        foreground_active = self._target_is_foreground()
         with self.condition:
             waiters = self._waiters
-        if waiters > 0 or self.unacknowledged_draft() is not None or self._daemon_work_active():
-            return "active", self.interval
+            self.foreground_active = foreground_active
+        if (
+            foreground_active
+            or waiters > 0
+            or self.unacknowledged_draft() is not None
+            or self._daemon_work_active()
+        ):
+            return "active", (
+                self.foreground_interval if foreground_active else self.interval
+            )
         return "idle", self.idle_interval
 
     def _run(self):
@@ -118,7 +161,7 @@ class DraftMonitor:
                         not self.stop_event.is_set()
                         and wake_generation == self._wake_generation
                     ):
-                        self.condition.wait()
+                        self.condition.wait(DRAFT_FOREGROUND_WATCH_INTERVAL_S)
                 continue
             started = time.perf_counter()
             event = None
@@ -321,10 +364,12 @@ class DraftMonitor:
                 "resolved_hwnd": self.resolved_hwnd,
                 "window_title_contains": self.window_title_contains,
                 "interval": self.interval,
+                "foreground_interval": self.foreground_interval,
                 "active_interval": self.interval,
                 "idle_interval": self.idle_interval,
                 "polling_mode": self.polling_mode,
                 "current_interval": self.current_interval,
+                "foreground_active": bool(self.foreground_active),
                 "revision": self.revision,
                 "acknowledged_revision": self.acknowledged_revision,
                 "pending_intervention": bool(

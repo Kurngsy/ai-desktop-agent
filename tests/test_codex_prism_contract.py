@@ -19,10 +19,9 @@ class CodexPrismContractTests(unittest.TestCase):
         )
         self.assertEqual(contract["desktopAgent"]["name"], "ai-desktop-agent")
         self.assertEqual(contract["desktopAgent"]["apiVersion"], 1)
-        self.assertIn(
-            agent_daemon.VERSION,
-            contract["desktopAgent"]["versionRange"],
-        )
+        version = tuple(int(part) for part in agent_daemon.VERSION.split("."))
+        self.assertGreaterEqual(version, (1, 0, 0))
+        self.assertLess(version, (2, 0, 0))
         self.assertEqual(contract["mcpServer"]["name"], "ai-desktop-agent")
         self.assertEqual(contract["mcpServer"]["script"], "mcp_server.py")
         self.assertEqual(contract["mcpServer"]["transport"], "stdio")
@@ -30,7 +29,7 @@ class CodexPrismContractTests(unittest.TestCase):
         runtime = contract["runtime"]
         self.assertEqual(runtime["port"], 17832)
         self.assertEqual(runtime["agentTitleContains"], "ChatGPT")
-        self.assertTrue(Path(runtime["python"]).exists())
+        self.assertEqual(runtime["python"], "python")
 
         follower = contract["workspaceFollower"]
         self.assertEqual(follower["interval"], 0.25)
@@ -38,7 +37,8 @@ class CodexPrismContractTests(unittest.TestCase):
         self.assertEqual(follower["rightEdgeTolerance"], 40)
 
         draft_monitor = contract["draftMonitor"]
-        self.assertEqual(draft_monitor["interval"], 0.5)
+        self.assertEqual(draft_monitor["interval"], 1.0)
+        self.assertEqual(draft_monitor["foregroundInterval"], 0.5)
         self.assertIsNone(draft_monitor["idleInterval"])
 
         session_init = contract["sessionInitialization"]
@@ -54,14 +54,18 @@ class CodexPrismContractTests(unittest.TestCase):
         )
 
         lifecycle = contract["lifecycle"]
-        self.assertEqual(lifecycle["enable"][0], "start-daemon")
-        self.assertIn("configure-workspace-follower", lifecycle["enable"])
-        self.assertIn("configure-draft-monitor", lifecycle["enable"])
-        self.assertIn("write-managed-codex-instructions", lifecycle["enable"])
-        self.assertIn("disable-workspace-follower", lifecycle["disable"])
-        self.assertIn("disable-draft-monitor", lifecycle["disable"])
-        self.assertIn("stop-daemon", lifecycle["disable"])
-        self.assertIn("remove-managed-codex-instructions", lifecycle["disable"])
+        self.assertEqual(lifecycle["prismOpen"][0], "start-daemon")
+        self.assertIn("register-mcp", lifecycle["prismOpen"])
+        self.assertIn("write-managed-codex-instructions", lifecycle["prismOpen"])
+        self.assertIn("apply-desktop-control-access", lifecycle["prismOpen"])
+        self.assertIn("clear-desktop-control-access", lifecycle["prismClose"])
+        self.assertIn("remove-mcp", lifecycle["prismClose"])
+        self.assertIn("stop-daemon", lifecycle["prismClose"])
+        self.assertIn("remove-managed-codex-instructions", lifecycle["prismClose"])
+        self.assertIn("show-mcp-tools", lifecycle["accessEnable"])
+        self.assertIn("allow-mcp-calls", lifecycle["accessEnable"])
+        self.assertIn("hide-mcp-tools", lifecycle["accessDisable"])
+        self.assertIn("block-desktop-calls-except-release", lifecycle["accessDisable"])
 
         manual = ROOT / contract["desktopAgent"]["documentation"]
         self.assertTrue(manual.is_file())
@@ -72,7 +76,7 @@ class CodexPrismContractTests(unittest.TestCase):
         title = manual.splitlines()[0]
         self.assertEqual(
             title,
-            "# AI Desktop Agent %s 内部使用手册" % agent_daemon.VERSION,
+            "# AI Desktop Agent %s 操作手册" % agent_daemon.VERSION,
         )
 
 

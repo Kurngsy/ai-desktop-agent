@@ -76,7 +76,9 @@ class DraftMonitorTests(unittest.TestCase):
                 "idle_interval": None,
             },
         )
-        with mock.patch.object(agent_daemon.BASE, "UIAInspector", return_value=inspector):
+        with mock.patch.object(agent_daemon.BASE, "UIAInspector", return_value=inspector), \
+                mock.patch.object(agent_daemon.BASE.user32, "GetForegroundWindow", return_value=99), \
+                mock.patch.object(agent_daemon.BASE, "window_title", return_value="Editor"):
             monitor.start()
             try:
                 time.sleep(0.30)
@@ -101,6 +103,57 @@ class DraftMonitorTests(unittest.TestCase):
                     time.sleep(0.02)
                 self.assertEqual(monitor.polling_mode, "idle")
                 self.assertIsNone(monitor.current_interval)
+                samples_at_idle = monitor.samples
+                time.sleep(0.30)
+                self.assertEqual(monitor.samples, samples_at_idle)
+            finally:
+                monitor.stop()
+
+    def test_target_moved_to_foreground_wakes_idle_monitor_without_activity_signal(self):
+        fake_daemon = FakeDaemon()
+        inspector = MutableInspector()
+        monitor = agent_daemon.DraftMonitor(
+            fake_daemon,
+            {
+                "window_title_contains": "ChatGPT",
+                "interval": 0.10,
+                "idle_interval": None,
+            },
+        )
+        foreground = {"hwnd": 99}
+        with mock.patch.object(agent_daemon.BASE, "UIAInspector", return_value=inspector), \
+                mock.patch.object(
+                    agent_daemon.BASE.user32,
+                    "GetForegroundWindow",
+                    side_effect=lambda: foreground["hwnd"],
+                ), mock.patch.object(
+                    agent_daemon.BASE,
+                    "window_title",
+                    side_effect=lambda hwnd: "ChatGPT" if int(hwnd) == 198704 else "Editor",
+                ):
+            monitor.start()
+            try:
+                time.sleep(0.15)
+                self.assertEqual(monitor.samples, 0)
+                self.assertEqual(monitor.polling_mode, "idle")
+
+                foreground["hwnd"] = 198704
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline and monitor.samples < 1:
+                    time.sleep(0.02)
+                self.assertGreaterEqual(monitor.samples, 1)
+                self.assertEqual(monitor.polling_mode, "active")
+                self.assertTrue(monitor.status()["foreground_active"])
+
+                foreground["hwnd"] = 99
+                monitor.acknowledge_current()
+                monitor.wake_for_activity()
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline:
+                    if monitor.polling_mode == "idle" and monitor.current_interval is None:
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(monitor.polling_mode, "idle")
                 samples_at_idle = monitor.samples
                 time.sleep(0.30)
                 self.assertEqual(monitor.samples, samples_at_idle)

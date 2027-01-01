@@ -14,7 +14,7 @@
     "transport": "stdio"
   },
   "runtime": {
-    "python": "F:\\python38\\python.exe",
+    "python": "python",
     "port": 17832,
     "agentTitleContains": "ChatGPT"
   },
@@ -24,7 +24,8 @@
     "rightEdgeTolerance": 40
   },
   "draftMonitor": {
-    "interval": 0.5,
+    "interval": 1.0,
+    "foregroundInterval": 0.5,
     "idleInterval": null
   },
   "sessionInitialization": {
@@ -39,17 +40,31 @@
     ]
   },
   "lifecycle": {
-    "enable": [
+    "prismOpen": [
       "start-daemon",
-      "configure-workspace-follower",
-      "configure-draft-monitor",
-      "write-managed-codex-instructions"
+      "register-mcp",
+      "write-managed-codex-instructions",
+      "apply-desktop-control-access"
     ],
-    "disable": [
+    "prismClose": [
+      "clear-desktop-control-access",
+      "remove-mcp",
       "disable-workspace-follower",
       "disable-draft-monitor",
       "stop-daemon",
       "remove-managed-codex-instructions"
+    ],
+    "accessEnable": [
+      "enable-workspace-follower",
+      "enable-draft-monitor",
+      "show-mcp-tools",
+      "allow-mcp-calls"
+    ],
+    "accessDisable": [
+      "hide-mcp-tools",
+      "block-desktop-calls-except-release",
+      "disable-workspace-follower",
+      "disable-draft-monitor"
     ]
   }
 }

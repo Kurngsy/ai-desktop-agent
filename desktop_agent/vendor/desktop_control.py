@@ -82,6 +82,9 @@ MOUSEEVENTF_RIGHTDOWN = 0x0008
 MOUSEEVENTF_RIGHTUP = 0x0010
 MOUSEEVENTF_MIDDLEDOWN = 0x0020
 MOUSEEVENTF_MIDDLEUP = 0x0040
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_ABSOLUTE = 0x8000
+MOUSEEVENTF_VIRTUALDESK = 0x4000
 MOUSEEVENTF_WHEEL = 0x0800
 MOUSEEVENTF_HWHEEL = 0x1000
 
@@ -168,14 +171,34 @@ def cursor_position():
     return point.x, point.y
 
 
-def mouse_event(flags, data=0):
+def mouse_event(flags, data=0, dx=0, dy=0):
     user32.mouse_event(
         ctypes.c_uint(flags),
-        ctypes.c_uint(0),
-        ctypes.c_uint(0),
+        ctypes.c_uint(dx & 0xFFFFFFFF),
+        ctypes.c_uint(dy & 0xFFFFFFFF),
         ctypes.c_uint(data & 0xFFFFFFFF),
         ctypes.c_void_p(0),
     )
+
+
+def move_pointer_absolute(x, y):
+    """Send a real absolute mouse-move event so drag motion reaches the target."""
+    x = int(round(float(x)))
+    y = int(round(float(y)))
+    left = int(user32.GetSystemMetrics(76))
+    top = int(user32.GetSystemMetrics(77))
+    width = max(1, int(user32.GetSystemMetrics(78)))
+    height = max(1, int(user32.GetSystemMetrics(79)))
+    normalized_x = 0 if width == 1 else int(round((x - left) * 65535.0 / float(width - 1)))
+    normalized_y = 0 if height == 1 else int(round((y - top) * 65535.0 / float(height - 1)))
+    mouse_event(
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        dx=max(0, min(65535, normalized_x)),
+        dy=max(0, min(65535, normalized_y)),
+    )
+    if cursor_position() != (x, y):
+        if not user32.SetCursorPos(x, y):
+            raise OSError("SetCursorPos failed after absolute pointer move")
 
 
 def move_cursor(x, y, duration=0.0, steps=None):

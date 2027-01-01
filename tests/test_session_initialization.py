@@ -7,6 +7,7 @@ from desktop_agent import daemon as agent_daemon
 from desktop_agent.session_initialization import (
     SessionBlockerRegistry,
     foreground_allows_session_focus,
+    related_window_relation,
     select_session_blockers,
 )
 
@@ -42,6 +43,31 @@ class SessionBlockerSelectionTests(unittest.TestCase):
         self.assertTrue(foreground_allows_session_focus({"hwnd": 30}, 50, 30, []))
         self.assertTrue(foreground_allows_session_focus({"hwnd": 40}, 50, 30, [40]))
         self.assertFalse(foreground_allows_session_focus({"hwnd": 80}, 50, 30, [40]))
+
+    def test_related_popup_detection_follows_owner_chain_and_same_process_popup(self):
+        target = {"hwnd": 50, "pid": 500}
+        owner_map = {
+            60: {"hwnd": 60, "pid": 500, "owner": 50, "popup_like": True},
+            61: {"hwnd": 61, "pid": 500, "owner": 60, "popup_like": True},
+            70: {"hwnd": 70, "pid": 500, "owner": 0, "popup_like": True},
+            80: {"hwnd": 80, "pid": 800, "owner": 0, "popup_like": True},
+        }
+        describe = lambda hwnd: owner_map.get(hwnd, {})
+        self.assertEqual(
+            related_window_relation(target, owner_map[60], describe),
+            "owned_dialog",
+        )
+        self.assertEqual(
+            related_window_relation(target, owner_map[61], describe),
+            "owned_dialog",
+        )
+        self.assertEqual(
+            related_window_relation(target, owner_map[70], describe),
+            "same_process_popup",
+        )
+        self.assertIsNone(
+            related_window_relation(target, owner_map[80], describe)
+        )
 
 
 class BlockerRegistryTests(unittest.TestCase):
@@ -238,6 +264,117 @@ class DaemonSessionInitializationTests(unittest.TestCase):
             job["stage"]["thinking"]["reason"],
             "native_session_preserves_target_foreground",
         )
+
+
+class ModalRoutingTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.daemon = agent_daemon.AgentDaemon("127.0.0.1", 0, self.temp.name)
+        self.daemon.configure_context({"enabled": False})
+        self.addCleanup(self.daemon.close)
+        self.target = {
+            "hwnd": 50,
+            "title": "Paint",
+            "pid": 500,
+            "class_name": "PaintMain",
+            "rect": [0, 0, 1000, 800],
+            "owner": 0,
+            "popup_like": False,
+        }
+        self.modal = {
+            "hwnd": 60,
+            "title": "Edit Colors",
+            "pid": 500,
+            "class_name": "#32770",
+            "rect": [200, 150, 650, 550],
+            "owner": 50,
+            "popup_like": True,
+        }
+        self.external = {
+            "hwnd": 70,
+            "title": "Unrelated overlay",
+            "pid": 700,
+            "class_name": "Overlay",
+            "rect": [400, 300, 700, 600],
+            "owner": 0,
+            "popup_like": True,
+        }
+
+    def test_owned_foreground_dialog_is_classified_as_input_surface(self):
+        descriptions = {50: self.target, 60: self.modal, 70: self.external}
+        with mock.patch.object(agent_daemon.BASE.user32, "GetForegroundWindow", return_value=60), \
+                mock.patch.object(
+                    agent_daemon.BASE,
+                    "describe_window",
+                    side_effect=lambda hwnd: descriptions.get(int(hwnd), {}),
+                ):
+            result = self.daemon._foreground_classification(
+                self.target,
+                agent={"hwnd": 30, "title": "ChatGPT", "rect": [0, 0, 500, 800]},
+            )
+        self.assertEqual(result["role"], "target_modal")
+        self.assertEqual(result["input_surface_hwnd"], 60)
+        self.assertEqual(result["related_popup"], "owned_dialog")
+
+    def test_owned_dialog_is_not_masked_as_an_occluder(self):
+        descriptions = {50: self.target, 60: self.modal, 70: self.external}
+        with mock.patch.object(
+            agent_daemon.BASE,
+            "visible_top_windows",
+            return_value=[60, 70, 50],
+        ), mock.patch.object(
+            agent_daemon.BASE,
+            "describe_window",
+            side_effect=lambda hwnd: descriptions.get(int(hwnd), {}),
+        ):
+            occluders = self.daemon._target_occluders(
+                self.target,
+                [0, 0, 1000, 800],
+            )
+        self.assertEqual(occluders, [[400, 300, 700, 600]])
+
+    def test_click_routes_to_foreground_owned_dialog_and_reports_surface(self):
+        descriptions = {50: self.target, 60: self.modal, 70: self.external}
+        self.daemon.find_window_info = mock.Mock(return_value=dict(self.target))
+        self.daemon._ensure_visual_autopilot_target = mock.Mock()
+        self.daemon._context_capture_enabled = mock.Mock(return_value=False)
+        telemetry = {
+            "pointer_on_target": True,
+            "target_position": [500, 400],
+            "end_position": [500, 400],
+            "external_pointer_interference": False,
+            "post_samples": [],
+        }
+        with mock.patch.object(agent_daemon.BASE.user32, "GetForegroundWindow", side_effect=[60, 60, 50]), \
+                mock.patch.object(agent_daemon.BASE.user32, "GetWindow", return_value=0), \
+                mock.patch.object(
+                    agent_daemon.BASE,
+                    "describe_window",
+                    side_effect=lambda hwnd: dict(descriptions.get(int(hwnd), self.target)),
+                ), \
+                mock.patch.object(agent_daemon.BASE, "window_title", return_value="Edit Colors"), \
+                mock.patch.object(agent_daemon.BASE, "cursor_position", return_value=(500, 400)), \
+                mock.patch.object(agent_daemon.BASE, "mouse_button") as mouse, \
+                mock.patch.object(agent_daemon, "instrumented_move_to", return_value=telemetry):
+            response = self.daemon.action({
+                "op": "click",
+                "window_hwnd": 50,
+                "x": 500,
+                "y": 400,
+                "wait": True,
+                "wait_ms": 3000,
+            }, _rpc_auto_stage=False)
+        self.assertTrue(response["ok"])
+        result = response["result"]
+        routing = result["window_telemetry"]
+        self.assertEqual(routing["input_routing"], "foreground_modal")
+        self.assertEqual(routing["target_hwnd"], 50)
+        self.assertEqual(routing["input_surface_hwnd"], 60)
+        self.assertEqual(routing["foreground_relation"], "owned_dialog")
+        self.assertTrue(result["action_record_id"].startswith("ar-"))
+        self.assertEqual(self.daemon.action_history.history(10)["count"], 1)
+        mouse.assert_called_once()
 
 if __name__ == "__main__":
     unittest.main()

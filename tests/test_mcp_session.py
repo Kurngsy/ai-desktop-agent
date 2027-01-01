@@ -1,5 +1,8 @@
 import json
-from io import BytesIO
+from io import BytesIO, StringIO
+from pathlib import Path
+import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -27,6 +30,12 @@ class FakeState:
         self.restorations = []
         self.activations = []
         self.blockers = []
+        self.observe_params = []
+        self.action_window_telemetry = None
+        self.action_record_id = "ar-1"
+        self.skill_calls = []
+        self.skill_status_calls = 0
+        self.record_calls = []
 
 
 class FakeBridge:
@@ -41,6 +50,55 @@ class FakeBridge:
         self.closed = True
 
     def call(self, method, params=None):
+        if method in (
+            "record_history", "motion_record_create", "motion_record_run",
+            "motion_record_get", "motion_record_list", "motion_record_delete",
+        ):
+            payload = dict(params or {})
+            self.state.record_calls.append((method, payload))
+            if method == "record_history":
+                return {"ok": True, "count": 2, "retained": 2, "actions": [
+                    {"record_id": "ar-1", "op": "move", "params": {"op": "move", "x": 10, "y": 20}},
+                    {"record_id": "ar-2", "op": "drag", "params": {"op": "drag", "x1": 30, "y1": 40, "x2": 80, "y2": 90}},
+                ]}
+            if method == "motion_record_create":
+                return {"ok": True, "block": {"name": payload.get("name"), "action_count": 2}}
+            if method == "motion_record_run":
+                return {"ok": True, "run_id": "mr-1", "input_mode": "direct", "executed_count": 2}
+            if method == "motion_record_list":
+                return {"ok": True, "count": 1, "blocks": [{"name": "stroke"}]}
+            if method == "motion_record_get":
+                return {"ok": True, "block": {"name": payload.get("name")}}
+            if method == "motion_record_delete":
+                return {"ok": True, "deleted": True, "name": payload.get("name")}
+        if method.startswith("visual_skill_"):
+            payload = dict(params or {})
+            self.state.skill_calls.append((method, payload))
+            if method == "visual_skill_define":
+                return {"ok": True, "skill": {"name": payload.get("name"), "steps": payload.get("steps")}}
+            if method == "visual_skill_run":
+                return {"ok": True, "run": {"run_id": "run-1", "status": "running"}}
+            if method == "visual_skill_status":
+                self.state.skill_status_calls += 1
+                return {
+                    "ok": True,
+                    "run": {
+                        "run_id": payload.get("run_id"),
+                        "status": "running" if self.state.skill_status_calls == 1 else "completed",
+                        "verification": {"status": "unverified", "level": 2},
+                    },
+                }
+            if method == "visual_skill_list":
+                return {"ok": True, "skills": [{"name": "paint-strokes"}], "count": 1}
+            if method == "visual_skill_get":
+                return {"ok": True, "skill": {"name": payload.get("name")}}
+            if method == "visual_skill_delete":
+                return {"ok": True, "deleted": payload.get("name")}
+            if method == "visual_skill_stop":
+                return {"ok": True, "stopped_run": {"run_id": payload.get("run_id")}}
+            if method == "visual_skill_receipts":
+                return {"ok": True, "receipt": {"run_id": payload.get("run_id")}}
+            return {"ok": True}
         if method == "initialize_session":
             params = dict(params or {})
             self.state.initializations.append(params)
@@ -178,6 +236,8 @@ class FakeBridge:
             return {
                 "ok": True,
                 "result": {
+                    "action_record_id": self.state.action_record_id,
+                    "window_telemetry": dict(self.state.action_window_telemetry or {}),
                     "post_observation": {
                         "foreground": {"rect": list(self.state.rect)}
                     }
@@ -208,15 +268,40 @@ class FakeBridge:
 
     def observe(self, method="snapshot", params=None):
         self.state.observe_calls += 1
+        params = dict(params or {})
+        self.state.observe_params.append(params)
         version = self.state.version
+        requested_region = params.get("region")
+        target_rect = list(self.state.rect)
+        if requested_region:
+            source_width = int(requested_region[2])
+            source_height = int(requested_region[3])
+            physical_region = [
+                int(target_rect[0]) + int(requested_region[0]),
+                int(target_rect[1]) + int(requested_region[1]),
+                source_width,
+                source_height,
+            ]
+        else:
+            source_width = int(target_rect[2] - target_rect[0])
+            source_height = int(target_rect[3] - target_rect[1])
+            physical_region = list(target_rect)
+        max_width = int(params.get("max_width", source_width) or source_width)
+        image_width = min(source_width, max_width)
+        image_height = max(1, int(round(source_height * image_width / float(max(1, source_width)))))
         metadata = {
             "ok": True,
             "request_id": "req-%d" % version,
             "snapshot": {
                 "captured_ms": 1000 + version,
-                "target_window": {"hwnd": 42, "title": "Target", "rect": list(self.state.rect)},
-                "window_rect": list(self.state.rect),
-                "foreground": {"hwnd": 42, "title": "Target", "rect": list(self.state.rect), "foreground": True},
+                "target_window": {"hwnd": 42, "title": "Target", "rect": list(target_rect)},
+                "window_rect": list(target_rect),
+                "region": physical_region,
+                "source_width": source_width,
+                "source_height": source_height,
+                "image_width": image_width,
+                "image_height": image_height,
+                "foreground": {"hwnd": 42, "title": "Target", "rect": list(target_rect), "foreground": True},
                 "cursor": {"x": 1, "y": 2, "space": "screen_px"},
                 "observation": {
                     "coverage": {"image": True},
@@ -329,10 +414,196 @@ class MCPServerTests(unittest.TestCase):
             "never query windows through a shell first",
             initialized["result"]["instructions"],
         )
+        self.assertIn(
+            "image_mode=detail",
+            initialized["result"]["instructions"],
+        )
+        self.assertIn(
+            "input_routing",
+            initialized["result"]["instructions"],
+        )
+        self.assertIn(
+            "desktop_skill",
+            initialized["result"]["instructions"],
+        )
+        self.assertIn(
+            "desktop_record",
+            initialized["result"]["instructions"],
+        )
+        self.assertIn(
+            "desktop_release",
+            initialized["result"]["instructions"],
+        )
+        self.assertIn(
+            "unfinished IME/composition fragment",
+            initialized["result"]["instructions"],
+        )
+        self.assertIn(
+            "total scheduled span is capped at 30 seconds",
+            initialized["result"]["instructions"],
+        )
+        self.assertIn(
+            "compact dispatch summary, not per-action logs",
+            initialized["result"]["instructions"],
+        )
+        self.assertIn(
+            "set pace_ms (0..1000) when the target drops fast input",
+            initialized["result"]["instructions"],
+        )
+        self.assertIn(
+            "closed-loop observe-act-collect-reassess cycles",
+            initialized["result"]["instructions"],
+        )
+        self.assertIn(
+            "desktop_record supports retroactive capture",
+            initialized["result"]["instructions"],
+        )
+        self.assertIn(
+            "sparse, arbitrary subset of meaningful record_ids",
+            initialized["result"]["instructions"],
+        )
+        self.assertNotIn("Never send or edit", initialized["result"]["instructions"])
         names = [item["name"] for item in listed["result"]["tools"]]
         self.assertEqual(names, [item["name"] for item in TOOLS])
         self.assertIn("desktop_observe", names)
         self.assertIn("desktop_acknowledge_draft", names)
+        self.assertIn("desktop_skill", names)
+        self.assertIn("desktop_record", names)
+        acknowledge = next(item for item in TOOLS if item["name"] == "desktop_acknowledge_draft")
+        self.assertIn("re-observe first", acknowledge["description"])
+        observe = next(item for item in TOOLS if item["name"] == "desktop_observe")
+        self.assertIn("transient IME/composition fragments", observe["description"])
+        self.assertIn("continuous monitor across actions", observe["description"])
+        self.assertIn("closed-loop observe-act-collect-reassess", observe["description"])
+        release = next(item for item in TOOLS if item["name"] == "desktop_release")
+        self.assertIn("clear observation series", release["description"])
+        record = next(item for item in TOOLS if item["name"] == "desktop_record")
+        self.assertIn("Supports retroactive capture", record["description"])
+        self.assertIn("arbitrary sparse, non-contiguous subset", record["description"])
+        sequence = next(item for item in TOOLS if item["name"] == "desktop_sequence")
+        self.assertIn("compact dispatch summary", sequence["description"])
+        self.assertIn("pace_ms", sequence["description"])
+
+    def test_prism_switch_hides_and_gates_tools_while_mcp_stays_registered(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            access_file = Path(temporary) / "desktop-control-access.json"
+            server = DesktopMCPServer(
+                bridge_factory=lambda: FakeBridge(self.state),
+                access_file=access_file,
+            )
+            try:
+                access_file.write_text(json.dumps({
+                    "managedBy": "codex-prism",
+                    "prismRunning": True,
+                    "enabled": False,
+                }), encoding="utf-8")
+                initialized = server.process({
+                    "jsonrpc": "2.0", "id": 0, "method": "initialize",
+                    "params": {"protocolVersion": "2024-11-05"},
+                })
+                self.assertTrue(initialized["result"]["capabilities"]["tools"]["listChanged"])
+                self.assertIn("switch is OFF", initialized["result"]["instructions"])
+                self.assertIn("Do not call or probe", initialized["result"]["instructions"])
+                listed = server.process({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {},
+                })
+                self.assertEqual(listed["result"]["tools"], [])
+                blocked = server.process({
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {
+                        "name": "desktop_session",
+                        "arguments": {"window_hwnd": 123},
+                    },
+                })
+                self.assertTrue(blocked["result"]["isError"])
+                payload = json.loads(blocked["result"]["content"][0]["text"])
+                self.assertEqual(payload["kind"], "desktop_control_disabled")
+
+                access_file.write_text(json.dumps({
+                    "managedBy": "codex-prism",
+                    "prismRunning": True,
+                    "enabled": True,
+                }), encoding="utf-8")
+                listed = server.process({
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {},
+                })
+                self.assertEqual(
+                    [item["name"] for item in listed["result"]["tools"]],
+                    [item["name"] for item in TOOLS],
+                )
+                started = server.process({
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {
+                        "name": "desktop_session",
+                        "arguments": {"window_hwnd": 123},
+                    },
+                })
+                self.assertFalse(started["result"]["isError"])
+
+                server.session.release()
+                access_file.unlink()
+                listed = server.process({
+                    "jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {},
+                })
+                self.assertEqual(listed["result"]["tools"], [])
+                closed = server.process({
+                    "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                    "params": {"name": "desktop_observe", "arguments": {}},
+                })
+                self.assertTrue(closed["result"]["isError"])
+                self.assertEqual(
+                    json.loads(closed["result"]["content"][0]["text"])["kind"],
+                    "desktop_control_disabled",
+                )
+            finally:
+                server.session.release()
+
+    def test_access_watcher_announces_live_tool_list_changes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            access_file = Path(temporary) / "desktop-control-access.json"
+            access_file.write_text(json.dumps({
+                "managedBy": "codex-prism",
+                "prismRunning": True,
+                "enabled": False,
+            }), encoding="utf-8")
+            output = StringIO()
+            server = DesktopMCPServer(
+                bridge_factory=lambda: FakeBridge(self.state),
+                output=output,
+                access_file=access_file,
+            )
+            watcher = threading.Thread(target=server.watch_access, daemon=True)
+            watcher.start()
+            try:
+                self.assertTrue(server.access_watcher_started.wait(1.0))
+                access_file.write_text(json.dumps({
+                    "managedBy": "codex-prism",
+                    "prismRunning": True,
+                    "enabled": True,
+                }), encoding="utf-8")
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    if "notifications/tools/list_changed" in output.getvalue():
+                        break
+                    time.sleep(0.05)
+                self.assertIn("notifications/tools/list_changed", output.getvalue())
+                access_file.write_text(json.dumps({
+                    "managedBy": "codex-prism",
+                    "prismRunning": True,
+                    "enabled": False,
+                }), encoding="utf-8")
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    if output.getvalue().count("notifications/tools/list_changed") >= 2:
+                        break
+                    time.sleep(0.05)
+                self.assertGreaterEqual(
+                    output.getvalue().count("notifications/tools/list_changed"),
+                    2,
+                )
+            finally:
+                server.stop_event.set()
+                watcher.join(timeout=1.0)
 
     def test_image_diff_reports_only_material_changed_region(self):
         before = Image.new("RGB", (200, 120), "white")
@@ -404,6 +675,230 @@ class MCPServerTests(unittest.TestCase):
         )
         self.assertTrue(metadata["draft_monitor"]["pending_intervention"])
         self.assertNotIn("samples", metadata["draft_monitor"])
+
+    def test_observe_series_releases_input_path_after_first_frame(self):
+        self.rpc(1, "tools/call", {
+            "name": "desktop_session", "arguments": {"window_hwnd": 42},
+        })
+        before_observes = self.state.observe_calls
+        before_details = self.server.session.stats["detail_observations"]
+        observed = self.rpc(2, "tools/call", {
+            "name": "desktop_observe",
+            "arguments": {
+                "count": 3,
+                "interval_ms": 200,
+                "image_mode": "detail",
+                "max_width": 800,
+            },
+        })
+        content = observed["result"]["content"]
+        self.assertEqual([item["type"] for item in content], ["text", "image"])
+        payload = json.loads(content[0]["text"])
+        self.assertTrue(payload["ok"])
+        series_id = payload["series_id"]
+        self.assertEqual(payload["requested_count"], 3)
+        self.assertEqual(payload["count"], 1)
+        self.assertEqual(payload["remaining"], 2)
+        self.assertFalse(payload["complete"])
+        self.assertEqual(payload["interval_ms"], 200.0)
+        self.assertEqual(payload["image_count"], 1)
+        self.assertEqual([item["sample_index"] for item in payload["observations"]], [0])
+        self.assertEqual([item["image_indices"] for item in payload["observations"]], [[0]])
+
+        acted = self.rpc(3, "tools/call", {
+            "name": "desktop_act",
+            "arguments": {"op": "click", "params": {"x": 10, "y": 20}},
+        })
+        acted_payload = json.loads(acted["result"]["content"][0]["text"])
+        self.assertTrue(acted_payload["input_dispatched"])
+        self.assertEqual(len(self.state.actions), 1)
+
+        deadline = time.monotonic() + 2.0
+        collected = None
+        while time.monotonic() < deadline:
+            fetched = self.rpc(4, "tools/call", {
+                "name": "desktop_observe",
+                "arguments": {"series_id": series_id},
+            })
+            collected_content = fetched["result"]["content"]
+            collected = json.loads(collected_content[0]["text"])
+            if collected["complete"] and collected["count"] == 3:
+                break
+            time.sleep(0.03)
+        self.assertIsNotNone(collected)
+        self.assertTrue(collected["complete"])
+        self.assertEqual(collected["requested_count"], 3)
+        self.assertEqual(collected["count"], 3)
+        self.assertEqual(collected["remaining"], 0)
+        self.assertEqual(collected["image_count"], 3)
+        self.assertEqual([item["sample_index"] for item in collected["observations"]], [0, 1, 2])
+        self.assertEqual([item["image_indices"] for item in collected["observations"]], [[0], [1], [2]])
+        offsets = [item["offset_ms"] for item in collected["observations"]]
+        self.assertEqual(offsets, sorted(offsets))
+        self.assertGreaterEqual(offsets[-1], 350.0)
+        self.assertEqual([item["type"] for item in collected_content], ["text", "image", "image", "image"])
+        self.assertEqual(content[1]["data"], "AAECAw==")
+        self.assertEqual(collected_content[1]["data"], "AAECAw==")
+        self.assertEqual(collected_content[-1]["data"], "AQECAw==")
+        elapsed_at_completion = collected["elapsed_ms"]
+        time.sleep(0.1)
+        again = self.rpc(5, "tools/call", {
+            "name": "desktop_observe",
+            "arguments": {"series_id": series_id},
+        })
+        self.assertEqual(
+            json.loads(again["result"]["content"][0]["text"])["elapsed_ms"],
+            elapsed_at_completion,
+        )
+        self.assertGreaterEqual(self.state.observe_calls, before_observes + 3)
+        self.assertEqual(
+            self.server.session.stats["detail_observations"],
+            before_details + 3,
+        )
+        self.assertTrue(all("count" not in item and "interval_ms" not in item for item in self.state.observe_params[-3:]))
+
+    def test_release_stops_active_background_observation_series(self):
+        self.rpc(1, "tools/call", {
+            "name": "desktop_session", "arguments": {"window_hwnd": 42},
+        })
+        started = self.rpc(2, "tools/call", {
+            "name": "desktop_observe",
+            "arguments": {"count": 3, "interval_ms": 500, "image_mode": "detail"},
+        })
+        payload = json.loads(started["result"]["content"][0]["text"])
+        self.assertFalse(payload["complete"])
+        with self.server.session.lock:
+            threads = list(self.server.session.observation_series_threads)
+        self.assertTrue(any(thread.is_alive() for thread in threads))
+        before = time.monotonic()
+        self.server.session.release()
+        self.assertLess(time.monotonic() - before, 1.5)
+        self.assertEqual(self.server.session.observation_series, {})
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+
+    def test_observation_series_marks_revoked_access_as_cancelled(self):
+        self.rpc(1, "tools/call", {
+            "name": "desktop_session", "arguments": {"window_hwnd": 42},
+        })
+        first, _images = self.server.session.observe({
+            "count": 3,
+            "interval_ms": 500,
+            "image_mode": "detail",
+        })
+        series_id = first["series_id"]
+        self.server.session.access_check = lambda: False
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with self.server.session.lock:
+                series = self.server.session.observation_series[series_id]
+                if series["complete"]:
+                    break
+            time.sleep(0.02)
+        view, _images = self.server.session.observe({"series_id": series_id})
+        self.assertTrue(view["complete"])
+        self.assertTrue(view["cancelled"])
+        self.assertEqual(view["count"], 1)
+        self.assertEqual(view["remaining"], 2)
+
+    def test_observe_series_rejects_invalid_count_interval_and_total_budget(self):
+        self.rpc(1, "tools/call", {
+            "name": "desktop_session", "arguments": {"window_hwnd": 42},
+        })
+        before_details = self.server.session.stats["detail_observations"]
+        invalid = (
+            {"count": 0},
+            {"count": 9},
+            {"count": True},
+            {"count": 2, "interval_ms": -1},
+            {"count": 2, "interval_ms": 5001},
+            {"count": 2, "interval_ms": True},
+            {"count": 8, "interval_ms": 5000},
+        )
+        for index, arguments in enumerate(invalid):
+            result = self.rpc(10 + index, "tools/call", {
+                "name": "desktop_observe", "arguments": dict(arguments),
+            })
+            self.assertTrue(result["result"]["isError"])
+            payload = json.loads(result["result"]["content"][0]["text"])
+            self.assertEqual(payload["kind"], "invalid_observation_options")
+        self.assertEqual(
+            self.server.session.stats["detail_observations"],
+            before_details,
+        )
+        self.assertEqual(self.state.actions, [])
+        missing = self.rpc(99, "tools/call", {
+            "name": "desktop_observe",
+            "arguments": {"series_id": "obs-series-missing"},
+        })
+        self.assertTrue(missing["result"]["isError"])
+        missing_payload = json.loads(missing["result"]["content"][0]["text"])
+        self.assertEqual(missing_payload["kind"], "observation_series_not_found")
+
+    def test_detail_observation_uses_fresh_per_call_width_quality_and_region(self):
+        self.rpc(1, "tools/call", {
+            "name": "desktop_session", "arguments": {"window_hwnd": 42},
+        })
+        before_revision = self.server.session.revision
+        observed = self.rpc(2, "tools/call", {
+            "name": "desktop_observe",
+            "arguments": {
+                "image_mode": "detail",
+                "max_width": 1800,
+                "quality": 88,
+                "region": [100, 50, 400, 220],
+            },
+        })
+        content = observed["result"]["content"]
+        metadata = json.loads(content[0]["text"])
+        self.assertEqual(content[1]["type"], "image")
+        image = metadata["image"]
+        self.assertEqual(image["mode"], "detail")
+        self.assertTrue(image["fresh"])
+        self.assertEqual(image["requested_max_width"], 1800)
+        self.assertEqual(image["quality"], 88)
+        self.assertEqual(image["requested_region"], [100, 50, 400, 220])
+        self.assertEqual(image["width"], 400)
+        self.assertEqual(image["source_width"], 400)
+        params = self.state.observe_params[-1]
+        self.assertEqual(params["max_width"], 1800)
+        self.assertEqual(params["quality"], 88)
+        self.assertEqual(params["region"], [100, 50, 400, 220])
+        self.assertFalse(params["defer_enrichment"])
+        self.assertEqual(self.server.session.revision, before_revision)
+        self.assertEqual(self.server.session.stats["detail_observations"], 1)
+
+    def test_detail_defaults_are_high_resolution_and_options_apply_only_to_that_call(self):
+        self.rpc(1, "tools/call", {
+            "name": "desktop_session",
+            "arguments": {"window_hwnd": 42, "max_width": 700, "quality": 45},
+        })
+        observed = self.rpc(2, "tools/call", {
+            "name": "desktop_observe", "arguments": {"image_mode": "detail"},
+        })
+        metadata = json.loads(observed["result"]["content"][0]["text"])
+        self.assertEqual(metadata["image"]["requested_max_width"], 2000)
+        self.assertEqual(metadata["image"]["quality"], 85)
+        self.assertIsNone(metadata["image"]["requested_region"])
+        self.assertEqual(self.state.observe_params[-1]["max_width"], 2000)
+        self.assertEqual(self.state.observe_params[-1]["quality"], 85)
+        self.assertEqual(self.server.session.max_width, 700)
+        self.assertEqual(self.server.session.quality, 45)
+
+    def test_detail_observation_rejects_invalid_region_and_quality(self):
+        self.rpc(1, "tools/call", {
+            "name": "desktop_session", "arguments": {"window_hwnd": 42},
+        })
+        for arguments in (
+            {"image_mode": "detail", "region": [0, 0, 0, 10]},
+            {"image_mode": "detail", "quality": 5},
+            {"image_mode": "detail", "max_width": 9000},
+        ):
+            result = self.rpc(3, "tools/call", {
+                "name": "desktop_observe", "arguments": arguments,
+            })
+            self.assertTrue(result["result"]["isError"])
+            payload = json.loads(result["result"]["content"][0]["text"])
+            self.assertEqual(payload["kind"], "invalid_observation_options")
 
     def test_unacknowledged_draft_is_visible_and_can_be_acknowledged_by_revision(self):
         self.rpc(1, "tools/call", {
@@ -516,9 +1011,44 @@ class MCPServerTests(unittest.TestCase):
             ]},
         })
         payload = json.loads(result["result"]["content"][0]["text"])
-        self.assertEqual([item["op"] for item in payload["actions"]], ["move", "scroll"])
+        self.assertEqual(payload["action_count"], 2)
+        self.assertEqual(payload["dispatched_count"], 2)
+        self.assertFalse(payload["aborted"])
+        self.assertNotIn("actions", payload)
         self.assertEqual(len(self.state.actions), 2)
         self.assertEqual(self.state.actions[0]["window_hwnd"], 42)
+
+    def test_sequence_pace_delays_between_actions_and_rejects_invalid_values(self):
+        self.state.draft_acknowledged = self.state.draft_revision
+        self.rpc(1, "tools/call", {
+            "name": "desktop_session", "arguments": {"window_hwnd": 42},
+        })
+        with mock.patch.object(self.server.session.stop_event, "wait", return_value=False) as wait:
+            result = self.rpc(2, "tools/call", {
+                "name": "desktop_sequence",
+                "arguments": {
+                    "actions": [
+                        {"op": "key", "params": {"combo": "right"}},
+                        {"op": "key", "params": {"combo": "right"}},
+                        {"op": "key", "params": {"combo": "right"}},
+                    ],
+                    "pace_ms": 25,
+                },
+            })
+        payload = json.loads(result["result"]["content"][0]["text"])
+        self.assertEqual(payload["dispatched_count"], 3)
+        self.assertEqual(
+            sum(call.args and call.args[0] == 0.025 for call in wait.call_args_list),
+            2,
+        )
+        for invalid in (-1, 1001, True, "25"):
+            rejected = self.rpc(3, "tools/call", {
+                "name": "desktop_sequence",
+                "arguments": {"actions": [{"op": "key", "params": {"combo": "right"}}], "pace_ms": invalid},
+            })
+            self.assertTrue(rejected["result"]["isError"])
+            error = json.loads(rejected["result"]["content"][0]["text"])
+            self.assertEqual(error["kind"], "invalid_sequence")
 
     def test_observe_since_current_revision_omits_duplicate_image(self):
         self.state.draft_acknowledged = self.state.draft_revision
@@ -607,6 +1137,10 @@ class MCPServerTests(unittest.TestCase):
         })
         payload = json.loads(result["result"]["content"][0]["text"])
         self.assertTrue(payload["aborted"])
+        self.assertEqual(payload["dispatched_count"], 0)
+        self.assertEqual(payload["remaining_actions"], 2)
+        self.assertEqual(payload["reason"], "draft_pending")
+        self.assertNotIn("actions", payload)
         self.assertEqual(len(self.state.actions), 0)
 
     def test_session_initializes_by_title_and_restores_minimized_blockers(self):
@@ -643,6 +1177,20 @@ class MCPServerTests(unittest.TestCase):
         self.assertEqual(summary["restoration"]["reason"], "release")
         self.assertEqual(summary["restoration"]["restored"], 1)
         self.assertEqual(self.state.restorations[-1]["reason"], "release")
+
+    def test_release_notifies_daemon_when_session_owns_no_managed_blockers(self):
+        self.state.draft_acknowledged = self.state.draft_revision
+        self.state.blockers = []
+        self.rpc(1, "tools/call", {
+            "name": "desktop_session", "arguments": {"window_hwnd": 42},
+        })
+        released = self.rpc(2, "tools/call", {
+            "name": "desktop_release", "arguments": {},
+        })
+        summary = json.loads(released["result"]["content"][0]["text"])
+        self.assertEqual(summary["restoration"]["reason"], "release")
+        self.assertEqual(self.state.restorations[-1]["reason"], "release")
+        self.assertIsNone(self.server.session.session_id)
 
     def test_native_action_delegates_foreground_ownership_to_daemon(self):
         self.state.draft_acknowledged = self.state.draft_revision
@@ -687,6 +1235,232 @@ class MCPServerTests(unittest.TestCase):
         payload = json.loads(acted["result"]["content"][0]["text"])
         self.assertNotIn("foreground_recovery", payload)
         self.assertEqual(self.state.activations, [])
+
+    def test_action_response_exposes_modal_input_routing(self):
+        self.state.draft_acknowledged = self.state.draft_revision
+        self.rpc(1, "tools/call", {
+            "name": "desktop_session", "arguments": {"window_hwnd": 42},
+        })
+        self.state.action_window_telemetry = {
+            "target_hwnd": 42,
+            "input_surface_hwnd": 77,
+            "input_routing": "foreground_modal",
+            "foreground_relation": "owned_dialog",
+        }
+        acted = self.rpc(2, "tools/call", {
+            "name": "desktop_act",
+            "arguments": {"op": "click", "params": {"x": 10, "y": 20}},
+        })
+        payload = json.loads(acted["result"]["content"][0]["text"])
+        self.assertEqual(payload["input_routing"], "foreground_modal")
+        self.assertEqual(payload["logical_target_hwnd"], 42)
+        self.assertEqual(payload["input_surface_hwnd"], 77)
+        self.assertEqual(payload["foreground_relation"], "owned_dialog")
+        self.assertEqual(payload["action_record_id"], "ar-1")
+
+    def test_action_readback_returns_fresh_high_resolution_image_atomically(self):
+        self.state.draft_acknowledged = self.state.draft_revision
+        self.rpc(1, "tools/call", {
+            "name": "desktop_session", "arguments": {"window_hwnd": 42},
+        })
+        acted = self.rpc(2, "tools/call", {
+            "name": "desktop_act",
+            "arguments": {
+                "op": "click",
+                "params": {"x": 500, "y": 400},
+                "readback": {
+                    "region": [100, 50, 300, 180],
+                    "delay_ms": 0,
+                    "max_width": 1400,
+                    "quality": 92,
+                },
+            },
+        })
+        content = acted["result"]["content"]
+        self.assertEqual([item["type"] for item in content], ["text", "image"])
+        payload = json.loads(content[0]["text"])
+        self.assertTrue(payload["input_dispatched"])
+        readback = payload["readback"]
+        self.assertEqual(readback["delay_ms"], 0)
+        image = readback["observation"]["image"]
+        self.assertEqual(image["mode"], "detail")
+        self.assertEqual(image["requested_region"], [100, 50, 300, 180])
+        self.assertEqual(image["requested_max_width"], 1400)
+        self.assertEqual(image["quality"], 92)
+        params = self.state.observe_params[-1]
+        self.assertEqual(params["region"], [100, 50, 300, 180])
+        self.assertEqual(params["max_width"], 1400)
+        self.assertEqual(params["quality"], 92)
+
+    def test_sequence_readback_runs_once_after_all_key_nudges(self):
+        self.state.draft_acknowledged = self.state.draft_revision
+        self.rpc(1, "tools/call", {
+            "name": "desktop_session", "arguments": {"window_hwnd": 42},
+        })
+        before_observes = self.state.observe_calls
+        result = self.rpc(2, "tools/call", {
+            "name": "desktop_sequence",
+            "arguments": {
+                "actions": [
+                    {"op": "key", "params": {"combo": "right"}},
+                    {"op": "key", "params": {"combo": "right"}},
+                    {"op": "key", "params": {"combo": "right"}},
+                ],
+                "readback": {
+                    "region": [200, 80, 180, 120],
+                    "delay_ms": 0,
+                },
+            },
+        })
+        content = result["result"]["content"]
+        self.assertEqual([item["type"] for item in content], ["text", "image"])
+        payload = json.loads(content[0]["text"])
+        self.assertEqual(payload["action_count"], 3)
+        self.assertEqual(payload["dispatched_count"], 3)
+        self.assertFalse(payload["aborted"])
+        self.assertNotIn("actions", payload)
+        self.assertEqual(payload["readback"]["observation"]["image"]["mode"], "detail")
+        self.assertEqual(self.state.observe_calls, before_observes + 1)
+        self.assertEqual(len(self.state.actions), 3)
+
+    def test_readback_rejects_invalid_delay(self):
+        self.state.draft_acknowledged = self.state.draft_revision
+        self.rpc(1, "tools/call", {
+            "name": "desktop_session", "arguments": {"window_hwnd": 42},
+        })
+        result = self.rpc(2, "tools/call", {
+            "name": "desktop_act",
+            "arguments": {
+                "op": "click",
+                "params": {"x": 10, "y": 20},
+                "readback": {"delay_ms": 9000},
+            },
+        })
+        self.assertTrue(result["result"]["isError"])
+        payload = json.loads(result["result"]["content"][0]["text"])
+        self.assertEqual(payload["kind"], "invalid_observation_options")
+        self.assertEqual(self.state.actions, [])
+
+    def test_desktop_skill_authors_persistent_skill_and_runs_with_session_binding(self):
+        self.state.draft_acknowledged = self.state.draft_revision
+        self.rpc(1, "tools/call", {
+            "name": "desktop_session", "arguments": {"window_hwnd": 42},
+        })
+        definition = {
+            "name": "paint-strokes",
+            "description": "Repeat three deterministic drag strokes",
+            "require_confirmation": False,
+            "steps": [
+                {"type": "action", "params": {"op": "drag", "x1": 10, "y1": 10, "x2": 100, "y2": 10, "duration": 0.1}},
+                {"type": "action", "params": {"op": "drag", "x1": 10, "y1": 30, "x2": 100, "y2": 30, "duration": 0.1}},
+            ],
+        }
+        defined = self.rpc(2, "tools/call", {
+            "name": "desktop_skill",
+            "arguments": {"operation": "define", "definition": definition},
+        })
+        payload = json.loads(defined["result"]["content"][0]["text"])
+        self.assertEqual(payload["skill"]["name"], "paint-strokes")
+        self.assertEqual(self.state.skill_calls[-1][1]["steps"], definition["steps"])
+
+        ran = self.rpc(3, "tools/call", {
+            "name": "desktop_skill",
+            "arguments": {
+                "operation": "run",
+                "name": "paint-strokes",
+                "wait": True,
+                "wait_timeout_s": 1.0,
+            },
+        })
+        run_payload = json.loads(ran["result"]["content"][0]["text"])
+        self.assertEqual(run_payload["run"]["status"], "completed")
+        run_call = next(call for call in self.state.skill_calls if call[0] == "visual_skill_run")
+        self.assertEqual(run_call[1]["bindings"]["window_hwnd"], 42)
+        self.assertGreaterEqual(self.state.skill_status_calls, 2)
+
+        listed = self.rpc(4, "tools/call", {
+            "name": "desktop_skill",
+            "arguments": {"operation": "list"},
+        })
+        listed_payload = json.loads(listed["result"]["content"][0]["text"])
+        self.assertEqual(listed_payload["count"], 1)
+
+    def test_desktop_record_history_create_and_direct_run_use_session_target(self):
+        self.state.draft_acknowledged = self.state.draft_revision
+        self.rpc(1, "tools/call", {
+            "name": "desktop_session", "arguments": {"window_hwnd": 42},
+        })
+        history = self.rpc(2, "tools/call", {
+            "name": "desktop_record",
+            "arguments": {"operation": "history", "limit": 25},
+        })
+        history_payload = json.loads(history["result"]["content"][0]["text"])
+        self.assertEqual(history_payload["count"], 2)
+        self.assertEqual(self.state.record_calls[-1][1]["limit"], 25)
+
+        created = self.rpc(3, "tools/call", {
+            "name": "desktop_record",
+            "arguments": {
+                "operation": "create",
+                "name": "stroke",
+                "purpose": "setup",
+                "record_ids": ["ar-1", "ar-2"],
+                "offsets": [{"record_id": "ar-2", "dx": 5, "dy_param": "shadow_dy"}],
+                "bindings": [{"record_id": "ar-1", "field": "text", "parameter": "color"}],
+                "parameters": {"shadow_dy": {"default": 0}},
+            },
+        })
+        created_payload = json.loads(created["result"]["content"][0]["text"])
+        self.assertEqual(created_payload["block"]["name"], "stroke")
+        create_call = self.state.record_calls[-1][1]
+        self.assertEqual(create_call["offsets"][0]["dy_param"], "shadow_dy")
+        self.assertEqual(create_call["bindings"][0]["parameter"], "color")
+        self.assertEqual(create_call["purpose"], "setup")
+
+        ran = self.rpc(4, "tools/call", {
+            "name": "desktop_record",
+            "arguments": {
+                "operation": "run",
+                "name": "stroke",
+                "parameters": {"shadow_dy": 12, "origin_x": 100},
+                "pace_ms": 0,
+                "batch_points": 32,
+            },
+        })
+        ran_payload = json.loads(ran["result"]["content"][0]["text"])
+        self.assertEqual(ran_payload["input_mode"], "direct")
+        run_call = self.state.record_calls[-1][1]
+        self.assertEqual(run_call["window_hwnd"], 42)
+        self.assertEqual(run_call["session_id"], self.server.session.session_id)
+        self.assertEqual(run_call["pace_ms"], 0.0)
+        self.assertEqual(run_call["batch_points"], 32)
+        self.assertEqual(run_call["parameters"]["shadow_dy"], 12)
+
+        listed = self.rpc(5, "tools/call", {
+            "name": "desktop_record", "arguments": {"operation": "list"},
+        })
+        listed_payload = json.loads(listed["result"]["content"][0]["text"])
+        self.assertEqual(listed_payload["count"], 1)
+
+    def test_sparse_meaningful_actions_can_be_grouped_into_one_record(self):
+        self.state.draft_acknowledged = self.state.draft_revision
+        self.rpc(1, "tools/call", {
+            "name": "desktop_session", "arguments": {"window_hwnd": 42},
+        })
+        created = self.rpc(2, "tools/call", {
+            "name": "desktop_record",
+            "arguments": {
+                "operation": "create",
+                "name": "verified-workflow",
+                "record_ids": ["ar-3", "ar-1"],
+            },
+        })
+        created_payload = json.loads(created["result"]["content"][0]["text"])
+        self.assertEqual(created_payload["block"]["name"], "verified-workflow")
+        self.assertEqual(
+            self.state.record_calls[-1][1]["record_ids"],
+            ["ar-3", "ar-1"],
+        )
 
 
 if __name__ == "__main__":

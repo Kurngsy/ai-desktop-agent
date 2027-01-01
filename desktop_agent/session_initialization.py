@@ -133,6 +133,38 @@ def foreground_allows_session_focus(
     }
 
 
+def related_window_relation(target, candidate, describe_window=None):
+    """Describe a foreground popup/dialog owned by or belonging to the target."""
+    target = target or {}
+    candidate = candidate or {}
+    target_hwnd = int(target.get("hwnd", 0) or 0)
+    candidate_hwnd = int(candidate.get("hwnd", 0) or 0)
+    if not target_hwnd or not candidate_hwnd or target_hwnd == candidate_hwnd:
+        return None
+    owner = int(candidate.get("owner", 0) or 0)
+    seen = {candidate_hwnd}
+    for _depth in range(6):
+        if owner == target_hwnd:
+            return "owned_dialog"
+        if not owner or owner in seen or not callable(describe_window):
+            break
+        seen.add(owner)
+        try:
+            owner_info = describe_window(owner) or {}
+        except Exception:
+            break
+        owner = int(owner_info.get("owner", 0) or 0)
+    target_pid = int(target.get("pid", 0) or 0)
+    candidate_pid = int(candidate.get("pid", 0) or 0)
+    if (
+        target_pid
+        and target_pid == candidate_pid
+        and (candidate.get("popup_like") or candidate.get("owner"))
+    ):
+        return "same_process_popup"
+    return None
+
+
 class SessionBlockerRegistry:
     """Track temporarily minimized blockers and restore them exactly once."""
 
