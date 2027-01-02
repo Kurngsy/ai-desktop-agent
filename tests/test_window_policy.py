@@ -160,6 +160,51 @@ class WindowPolicyGeometryTests(unittest.TestCase):
         self.assertEqual(selected["mode"], "fullscreen")
         self.assertEqual(selected["window"]["hwnd"], 40)
 
+    def test_follow_mode_ignores_desktop_shell_after_show_desktop(self):
+        windows = [
+            {
+                "hwnd": 65918,
+                "title": "Program Manager",
+                "class_name": "Progman",
+                "rect": [0, 0, 2560, 1440],
+            },
+            {
+                "hwnd": 10,
+                "title": "ChatGPT",
+                "class_name": "Chrome_WidgetWin_1",
+                "rect": [0, 630, 610, 1380],
+            },
+        ]
+        selected = window_policy.select_follow_workspace_mode(
+            windows,
+            self.work,
+            foreground_hwnd=65918,
+            agent_hwnd=10,
+        )
+        self.assertIsNone(selected)
+
+    def test_follow_mode_ignores_workerw_desktop_shell(self):
+        windows = [
+            {
+                "hwnd": 88,
+                "title": "Desktop",
+                "class_name": "WorkerW",
+                "rect": [0, 0, 2560, 1380],
+            },
+            {
+                "hwnd": 10,
+                "title": "ChatGPT",
+                "class_name": "Chrome_WidgetWin_1",
+                "rect": [0, 0, 1210, 1380],
+            },
+        ]
+        self.assertIsNone(window_policy.select_follow_workspace_mode(
+            windows,
+            self.work,
+            foreground_hwnd=88,
+            agent_hwnd=10,
+        ))
+
     def test_follow_mode_ignores_background_and_agent_fullscreen(self):
         windows = [
             {"hwnd": 40, "title": "Background Fullscreen", "rect": [0, 0, 2560, 1380]},

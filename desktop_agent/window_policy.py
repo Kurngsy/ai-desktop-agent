@@ -2,6 +2,20 @@
 
 
 MIN_HIDDEN_LEFT_COVERAGE = 0.80
+DESKTOP_SHELL_CLASSES = frozenset((
+    "progman",
+    "workerw",
+    "shell_traywnd",
+    "shell_secondarytraywnd",
+))
+
+
+def _is_desktop_shell_window(info):
+    if not isinstance(info, dict):
+        return False
+    class_name = str(info.get("class_name") or "").strip().casefold()
+    title = str(info.get("title") or "").strip().casefold()
+    return class_name in DESKTOP_SHELL_CLASSES or title == "program manager"
 
 
 def rect_is_valid(rect):
@@ -367,8 +381,12 @@ def select_follow_workspace_mode(
     """Choose fullscreen overlay or right-half complement for the follower."""
     foreground_hwnd = int(foreground_hwnd or 0)
     excluded = int(agent_hwnd) if agent_hwnd is not None else None
+    follow_windows = [
+        info for info in (windows or [])
+        if not _is_desktop_shell_window(info)
+    ]
     def fullscreen_info_for(hwnd):
-        for info in windows or []:
+        for info in follow_windows:
             try:
                 candidate_hwnd = int(info.get("hwnd", 0) or 0)
                 rect = [int(v) for v in (info.get("rect") or [])]
@@ -387,7 +405,7 @@ def select_follow_workspace_mode(
         return None
 
     if foreground_hwnd and foreground_hwnd != excluded:
-        for info in windows or []:
+        for info in follow_windows:
             try:
                 hwnd = int(info.get("hwnd", 0) or 0)
                 rect = [int(v) for v in (info.get("rect") or [])]
@@ -409,7 +427,7 @@ def select_follow_workspace_mode(
             retained["reason"] = "retained_fullscreen_target"
             return retained
     right_selected = select_right_workspace_window(
-        windows,
+        follow_windows,
         work_area,
         agent_hwnd=agent_hwnd,
         edge_tolerance=edge_tolerance,
@@ -418,7 +436,7 @@ def select_follow_workspace_mode(
     agent_index = None
     agent_rect = None
     if excluded is not None:
-        for index, info in enumerate(windows or []):
+        for index, info in enumerate(follow_windows):
             try:
                 if int(info.get("hwnd", 0) or 0) == excluded:
                     agent_index = index
@@ -428,9 +446,9 @@ def select_follow_workspace_mode(
                 continue
     # A left-anchored window above the agent always blocks the left half.
     above_agent = (
-        list(windows or [])
+        list(follow_windows)
         if agent_index is None
-        else list(windows or [])[:agent_index]
+        else list(follow_windows)[:agent_index]
     )
     left_selected = select_left_workspace_window(
         above_agent,
@@ -451,7 +469,7 @@ def select_follow_workspace_mode(
             ignore_hidden_left = coverage >= MIN_HIDDEN_LEFT_COVERAGE
         if not ignore_hidden_left:
             left_selected = select_left_workspace_window(
-                windows,
+                follow_windows,
                 work_area,
                 agent_hwnd=agent_hwnd,
                 edge_tolerance=edge_tolerance,

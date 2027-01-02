@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Workspace-follower now excludes desktop shell windows (`Progman`, `WorkerW`, taskbar classes) from target and fullscreen detection. Clicking Show Desktop now enters `yield/no_followable_window` instead of treating Program Manager as a fullscreen app and restoring ChatGPT as a topmost small overlay.
 - Visual Autopilot `focus` now ranks regions using a rolling 5 second change window and exposes `samples`, `change_count_recent`, `change_rate_hz`, `observed_ms` and `confidence` in addition to motion, edge density, stability and AI annotations.
 - Successful input actions trigger a short high-cadence Visual Autopilot burst (default 100 ms samples for 1.5 seconds) before returning to normal idle backoff, improving detection of stroke completion and brief submit/loading transitions without raising steady-state capture cost.
 - `desktop_act` and `desktop_sequence` readback now accept optional `expect_color:{rgb,tolerance}`. The returned crop is reduced to mean RGB and produces explicit `confirmed`, `failed` or `unverified` verification instead of treating generic pixel change as semantic success.
