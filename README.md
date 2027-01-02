@@ -70,6 +70,8 @@ python -B agent.py stop
 
 daemon 默认监听 `127.0.0.1:17832`。首次启动会在 `runtime/token.txt` 生成随机本机令牌；只有携带令牌的本机客户端可以调用。运行状态和本地配置也位于 `runtime/`。
 
+直接运行 Desktop Agent 时，daemon 会保持到显式停止。通过标准 Windows Prism 安装时，其生命周期跟随 Codex (Prism)：启动时创建 Prism daemon 与 Desktop Agent，完全退出 Codex 后 Prism daemon 会停止并清理临时注册，Desktop Agent 也随之停止；下一次启动会重新创建。
+
 ## 调用方式
 
 PowerShell 5 的原生管道可能损坏非 ASCII 文本。默认使用 `agent_safe.py` 的无引号 `key=value` 或 UTF-8 参数文件：

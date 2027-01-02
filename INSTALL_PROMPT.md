@@ -25,6 +25,7 @@
    - 执行：python -B agent.py start
    - 执行：python -B agent.py status
    - 确认返回的本机服务状态正常，不发送任何桌面输入，不关闭或修改用户正在使用的窗口。
+   - 这个独立安装提示直接启动的 daemon 会保持到 agent.py stop、卸载或 Windows 注销/关机。通过标准 Windows Prism 安装时，Desktop Agent 的生命周期跟随 Codex (Prism)：启动时创建，完全退出 Codex 后随 Prism daemon 一起停止，下一次启动重新创建。不要同时保留两套同类桌面自动化进程。
 
 6. 不要安装 Prism，不要修改 ~/.codex/AGENTS.md，也不要配置桌面控制开关。若用户之后需要 Prism，可再使用 Kurngsy/codex-prism-slim 仓库中的完整安装提示。
 

@@ -70,6 +70,8 @@ python -B agent.py stop
 
 daemon 默认只监听 `127.0.0.1:17832`，使用 `runtime/token.txt` 中的本机随机令牌认证。不要公开或复制该令牌。
 
+直接运行 `python -B agent.py start` 时，daemon 会保持到显式停止。通过标准 Windows Prism 安装时，其生命周期跟随 Codex (Prism)：启动时创建 Prism daemon 和 Desktop Agent，完全退出 Codex 后两者都会停止并清理临时注册，下一次启动重新创建。不要在 Codex (Prism) 的进程管理之外手工留下第二套常驻进程。
+
 Desktop Agent 本身没有可视化主窗口。直接用命令行调用主要面向开发者、底层集成和排障；日常使用应通过 Codex Prism Slim 的进程托管与访问开关、Codex 原生 MCP 工具或已授权的客户端。
 
 ## 5. 什么时候需要人工介入
