@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "benchmark": "desktop-ai-operation",
+  "task": "choice",
+  "seed": 20270102,
+  "rounds": 12,
+  "startedAt": "2027-01-02T05:32:58.0470822Z",
+  "completedAt": "2027-01-02T05:34:47.5075593Z",
+  "results": [
+    {"round":1,"target":"Schedule","chosen":"Schedule","correct":true,"elapsedMs":17339},
+    {"round":2,"target":"Escalate","chosen":"Escalate","correct":true,"elapsedMs":24853},
+    {"round":3,"target":"Share","chosen":"Share","correct":true,"elapsedMs":8166},
+    {"round":4,"target":"Approve","chosen":"Approve","correct":true,"elapsedMs":5356},
+    {"round":5,"target":"Delegate","chosen":"Delegate","correct":true,"elapsedMs":5769},
+    {"round":6,"target":"Reject","chosen":"Reject","correct":true,"elapsedMs":6729},
+    {"round":7,"target":"Rollback","chosen":"Rollback","correct":true,"elapsedMs":5574},
+    {"round":8,"target":"Verify","chosen":"Verify","correct":true,"elapsedMs":5945},
+    {"round":9,"target":"Publish","chosen":"Publish","correct":true,"elapsedMs":5652},
+    {"round":10,"target":"Review","chosen":"Review","correct":true,"elapsedMs":5137},
+    {"round":11,"target":"Withhold","chosen":"Withhold","correct":true,"elapsedMs":5724},
+    {"round":12,"target":"Archive","chosen":"Archive","correct":true,"elapsedMs":5268}
+  ],
+  "summary": {
+    "correct": 12,
+    "total": 12,
+    "accuracy": 1.0000,
+    "wrongClicks": 0,
+    "medianElapsedMs": 5769
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "benchmark": "desktop-ai-operation",
+  "task": "form",
+  "seed": 20270102,
+  "rounds": 5,
+  "startedAt": "2027-01-02T05:34:58.5796749Z",
+  "completedAt": "2027-01-02T05:35:56.7417304Z",
+  "results": [
+    {"round":1,"target":"6Y4-DKC / Normal","chosen":"Normal / 6Y4-DKC","correct":true,"elapsedMs":20442},
+    {"round":2,"target":"F2F-Z3W / Normal","chosen":"Normal / F2F-Z3W","correct":true,"elapsedMs":9572},
+    {"round":3,"target":"2QH-EEX / Normal","chosen":"Normal / 2QH-EEX","correct":true,"elapsedMs":7988},
+    {"round":4,"target":"DC8-287 / Low","chosen":"Low / DC8-287","correct":true,"elapsedMs":8711},
+    {"round":5,"target":"JWH-BD8 / Low","chosen":"Low / JWH-BD8","correct":true,"elapsedMs":8075}
+  ],
+  "summary": {
+    "correct": 5,
+    "total": 5,
+    "accuracy": 1.0000,
+    "wrongClicks": 0,
+    "medianElapsedMs": 8711
+  }
+}
