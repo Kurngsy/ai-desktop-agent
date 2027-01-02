@@ -16,7 +16,11 @@ import time
 
 APP_ROOT = Path(__file__).resolve().parent
 DAEMON = APP_ROOT / "desktop_agent" / "daemon.py"
-RUNTIME_DIR = APP_ROOT / "runtime"
+RUNTIME_DIR = (
+    Path(os.environ["DESKTOP_AGENT_RUNTIME_DIR"]).expanduser().resolve()
+    if os.environ.get("DESKTOP_AGENT_RUNTIME_DIR")
+    else APP_ROOT / "runtime"
+)
 TOKEN_FILE = RUNTIME_DIR / "token.txt"
 PID_FILE = RUNTIME_DIR / "daemon.pid"
 PYTHON = Path(os.environ.get("DESKTOP_AGENT_PYTHON") or sys.executable)

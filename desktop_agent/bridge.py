@@ -6,6 +6,7 @@ from model-visible text, while the daemon's existing RPC contract is unchanged.
 
 import base64
 import json
+import os
 from pathlib import Path
 import socket
 import threading
@@ -42,7 +43,7 @@ class ModelObservation:
 class DesktopBridge:
     def __init__(self, runtime_dir=None, host="127.0.0.1", port=17832,
                  timeout=35.0):
-        runtime = Path(runtime_dir or (
+        runtime = Path(runtime_dir or os.environ.get("DESKTOP_AGENT_RUNTIME_DIR") or (
             Path(__file__).resolve().parent.parent / "runtime"
         ))
         self.token = (runtime / "token.txt").read_text(encoding="utf-8").strip()

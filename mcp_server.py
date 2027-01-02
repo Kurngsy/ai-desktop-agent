@@ -5,6 +5,7 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 import secrets
 from pathlib import Path
 import sys
@@ -23,7 +24,8 @@ from desktop_agent.mcp_session import DesktopMCPSession  # noqa: E402
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_VERSION = "1.0.3"
-DEFAULT_ACCESS_FILE = Path.home() / ".codex-prism" / "desktop-control-access.json"
+PRISM_STATE_DIR = Path(os.environ.get("CODEX_PRISM_STATE_DIR") or (Path.home() / ".codex-prism"))
+DEFAULT_ACCESS_FILE = PRISM_STATE_DIR / "desktop-control-access.json"
 
 
 TOOLS = [
@@ -572,7 +574,8 @@ def main():
         except Exception:
             pass
     parser = argparse.ArgumentParser()
-    parser.add_argument("--runtime-dir", default=str(ROOT / "runtime"))
+    runtime_dir = os.environ.get("DESKTOP_AGENT_RUNTIME_DIR") or str(ROOT / "runtime")
+    parser.add_argument("--runtime-dir", default=runtime_dir)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=17832)
     parser.add_argument("--access-file", default=str(DEFAULT_ACCESS_FILE))
