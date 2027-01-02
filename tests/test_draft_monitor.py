@@ -6,6 +6,7 @@ import unittest
 from unittest import mock
 
 from desktop_agent import daemon as agent_daemon
+from desktop_agent import draft_monitor
 
 
 class FakeEventBus:
@@ -68,6 +69,12 @@ class MutableInspector:
 
 
 class DraftMonitorTests(unittest.TestCase):
+    def test_internal_composer_routes_are_not_user_drafts(self):
+        internal = "app://-/index.html?initialRoute=%2Favatar-overlay"
+        self.assertEqual(draft_monitor.normalize_draft_value(internal), "")
+        self.assertEqual(draft_monitor.normalize_draft_value("不要发送"), "不要发送")
+        self.assertEqual(draft_monitor.normalize_draft_value("app://example"), "app://example")
+
     def test_idle_monitor_waits_without_polling_until_activity_wakes_it(self):
         fake_daemon = FakeDaemon()
         inspector = MutableInspector()

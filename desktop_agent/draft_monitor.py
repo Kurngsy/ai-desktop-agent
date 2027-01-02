@@ -27,6 +27,14 @@ except ImportError:  # Direct script execution keeps desktop_agent/ on sys.path.
 
 
 DRAFT_FOREGROUND_WATCH_INTERVAL_S = 0.25
+INTERNAL_COMPOSER_ROUTES = ("app://-/index.html?initialRoute=",)
+
+
+def normalize_draft_value(raw_value):
+    value = str(raw_value or "").replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+    if any(value.startswith(prefix) for prefix in INTERNAL_COMPOSER_ROUTES):
+        return ""
+    return value
 
 
 class DraftMonitor:
@@ -263,8 +271,7 @@ class DraftMonitor:
                     "visible_coverage": round(float(selected_coverage), 4),
                     "candidate_count": len(rows),
                 }
-                raw_value = str(selected.get("value") or "")
-                value = raw_value.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+                value = normalize_draft_value(selected.get("value"))
                 captured_ms = now_ms()
                 with self.condition:
                     self.samples += 1
